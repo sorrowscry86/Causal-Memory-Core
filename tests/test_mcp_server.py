@@ -405,9 +405,8 @@ class TestMCPServer(unittest.TestCase):
             init_msg = "Causal Memory Core initialized successfully"
             mock_logger.info.assert_any_call(init_msg)
             
-            # Verify event addition logging
-            event_msg = "Added event to memory: Test event"
-            mock_logger.info.assert_any_call(event_msg)
+            # Verify event addition logging (length only; memory text is not logged)
+            mock_logger.info.assert_any_call("Added event to memory (%d chars)", len("Test event"))
 
         asyncio.run(run_test())
 

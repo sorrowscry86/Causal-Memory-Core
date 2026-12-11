@@ -34,7 +34,7 @@ class TestConfig(unittest.TestCase):
                 
                 # Test default LLM settings
                 self.assertIsNone(Config.OPENAI_API_KEY)
-                self.assertEqual(Config.LLM_MODEL, 'gpt-4')
+                self.assertEqual(Config.LLM_MODEL, 'gpt-4o-mini')
                 self.assertEqual(Config.LLM_TEMPERATURE, 0.1)
                 
                 # Test default search settings
@@ -44,7 +44,7 @@ class TestConfig(unittest.TestCase):
                 
                 # Test default MCP server settings
                 self.assertEqual(Config.MCP_SERVER_NAME, 'causal-memory-core')
-                self.assertEqual(Config.MCP_SERVER_VERSION, '1.2.0')
+                self.assertEqual(Config.MCP_SERVER_VERSION, '1.3.0')
 
     def test_environment_variable_loading(self):
         """Test that Config correctly loads values from environment vars"""
@@ -215,7 +215,7 @@ class TestConfig(unittest.TestCase):
             # Only OPENAI_API_KEY is set, others should be defaults
             self.assertEqual(Config.OPENAI_API_KEY, 'sk-minimal-test-key')
             self.assertEqual(Config.DB_PATH, 'causal_memory.db')
-            self.assertEqual(Config.LLM_MODEL, 'gpt-3.5-turbo')
+            self.assertEqual(Config.LLM_MODEL, 'gpt-4o-mini')
             self.assertEqual(Config.MAX_POTENTIAL_CAUSES, 5)
 
     def test_embedding_dimension_constant(self):

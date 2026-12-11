@@ -62,7 +62,7 @@ class TestCausalMemoryCoreMCPServerE2E:
         
         # Verify tools are returned
         assert isinstance(tools, list)
-        assert len(tools) == 2  # add_event and query
+        assert len(tools) == 5  # add_event, query, run_memory_maintenance, query_as_ref, add_event_chain
         
         # Verify add_event tool
         add_event_tool = next((tool for tool in tools if tool.name == "add_event"), None)
@@ -91,7 +91,7 @@ class TestCausalMemoryCoreMCPServerE2E:
             assert isinstance(result, list)
             assert len(result) == 1
             assert isinstance(result[0], types.TextContent)
-            assert "Successfully added event" in result[0].text
+            assert "Event logged to Causal Memory" in result[0].text
             assert "User clicked the submit button" in result[0].text
             
             # Verify memory core was called
@@ -129,13 +129,13 @@ class TestCausalMemoryCoreMCPServerE2E:
             result1 = await handle_call_tool("add_event", {
                 "effect": "User opened file browser"
             })
-            assert "Successfully added event" in result1[0].text
+            assert "Event logged to Causal Memory" in result1[0].text
             
             # Step 2: Add second related event  
             result2 = await handle_call_tool("add_event", {
                 "effect": "User selected a document file"
             })
-            assert "Successfully added event" in result2[0].text
+            assert "Event logged to Causal Memory" in result2[0].text
             
             # Step 3: Query for context about the workflow
             mock_memory_core.get_context.return_value = "Initially, User opened file browser. This led to User selected a document file."
@@ -233,7 +233,7 @@ class TestCausalMemoryCoreMCPServerE2E:
             
             for event in special_events:
                 result = await handle_call_tool("add_event", {"effect": event})
-                assert "Successfully added event" in result[0].text
+                assert "Event logged to Causal Memory" in result[0].text
                 assert event in result[0].text
             
             # Test query with special characters
@@ -257,7 +257,7 @@ class TestCausalMemoryCoreMCPServerE2E:
             
             result = await handle_call_tool("add_event", {"effect": long_event})
             
-            assert "Successfully added event" in result[0].text
+            assert "Event logged to Causal Memory" in result[0].text
             # Verify the long content is handled properly
             mock_memory_core.add_event.assert_called_with(long_event)
             
@@ -289,7 +289,7 @@ class TestCausalMemoryCoreMCPServerE2E:
             # Verify all calls succeeded
             assert len(results) == 5
             for i, result in enumerate(results):
-                assert "Successfully added event" in result[0].text
+                assert "Event logged to Causal Memory" in result[0].text
                 assert f"Concurrent event {i}" in result[0].text
             
             # Verify all events were added to memory core

@@ -1,0 +1,18 @@
+# Exact versions verified by the test suite (test/runtime parity).
+# Regenerate after upgrading: run tests, then update these pins.
+duckdb==2.0.1
+sentence-transformers==6.3.0
+transformers==5.27.1
+openai==3.66.0
+numpy==2.5.5
+python-dotenv==1.2.4
+mcp==1.30.0
+starlette==1.10.0
+uvicorn==0.56.0
+fastapi==0.166.0
+slowapi==0.1.10
+httpx==0.29.0
+pydantic==2.14.3
+pydantic-settings==2.16.4
+sse-starlette==3.7.1
+anyio==4.16.0

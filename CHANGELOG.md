@@ -4,6 +4,27 @@ All notable changes to this project will be documented in this file.
 
 The format is based on Keep a Changelog, and this project adheres to Semantic Versioning.
 
+## [1.3.0] - 2026-12-11
+
+### Added
+- Unified hosted server `src/cmc_server.py`: REST + MCP Streamable HTTP (`/mcp`) + legacy SSE (`/sse`) in one process sharing one DuckDB file.
+- Per-agent token auth (`CMC_AGENT_KEYS`, SHA-256 hashes only) with `read`/`write`/`admin` roles, enforced on REST routes and per MCP tool; fails closed when unset or malformed.
+- `scripts/cmc_agent_token.py` to mint agent tokens.
+- Event attribution (`agent` column), `idempotency_key` for retry-safe writes, `/stats` per-agent counts, `/whoami`.
+- Scheduled vitality maintenance loop; `/health` reports database, auth, causal mode and maintenance errors.
+- Built-in `make_ref` fallback so `query_as_ref` works without the external vcL2L library.
+- `docs/CONNECTING_AGENTS.md`.
+
+### Changed
+- LLM is optional for the hosted server (`CMC_LLM_OPTIONAL`); without a key CMC runs in heuristic mode and says so on `/health`.
+- Default `LLM_MODEL` is now `gpt-4o-mini`.
+- `mcp` pinned `<2` (2.x removed the decorator API and crashed the server); tested versions pinned in `constraints.txt`.
+- Docker image bakes the embedding model (no download at boot); Railway healthcheck on `/health`, single replica.
+- DuckDB access serialized with a lock; memory text no longer written to logs.
+
+### Fixed
+- Stale tests (tool count, default model, log message).
+
 ## [1.2.0] - 2026-06-21 - Vitality Memory System + vcL2l Integration
 
 ### Added
