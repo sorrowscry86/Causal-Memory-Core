@@ -61,7 +61,7 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("causal-memory-mcp")
 
 # Create server instance
-server = Server(Config.MCP_SERVER_NAME)
+server = Server(Config.MCP_SERVER_NAME, version=Config.MCP_SERVER_VERSION)
 
 # Global memory core instance
 memory_core = None
