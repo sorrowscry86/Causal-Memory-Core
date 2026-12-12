@@ -36,7 +36,9 @@ jobs:
     - name: 🔧 Install dependencies
       run: |
         python -m pip install --upgrade pip
-        pip install -r requirements.txt -c constraints.txt
+        # Exact pins (constraints.txt) match the Python 3.12 Docker runtime.
+        if [ "${{ matrix.python-version }}" = "3.12" ]; then C="-c constraints.txt"; else C=""; fi
+        pip install -r requirements.txt $C
         pip install -r requirements-dev.txt
 
     - name: 🎯 Lint with flake8
