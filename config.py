@@ -16,7 +16,7 @@ class Config:
     # LLM settings
     OPENAI_API_KEY = os.getenv('OPENAI_API_KEY')
     OPENAI_BASE_URL = os.getenv('OPENAI_BASE_URL')
-    LLM_MODEL = os.getenv('LLM_MODEL', 'gpt-4')
+    LLM_MODEL = os.getenv('LLM_MODEL', 'gpt-4o-mini')
     LLM_TEMPERATURE = float(os.getenv('LLM_TEMPERATURE', '0.1'))
     
     # Search settings
@@ -37,4 +37,4 @@ class Config:
 
     # MCP Server settings
     MCP_SERVER_NAME = os.getenv('MCP_SERVER_NAME', 'causal-memory-core')
-    MCP_SERVER_VERSION = os.getenv('MCP_SERVER_VERSION', '1.2.0')
+    MCP_SERVER_VERSION = os.getenv('MCP_SERVER_VERSION', '1.3.0')

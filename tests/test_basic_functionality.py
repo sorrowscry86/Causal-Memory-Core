@@ -12,6 +12,11 @@ from pathlib import Path
 # Add src to path
 sys.path.insert(0, str(Path(__file__).parent / "src"))
 
+if __name__ != "__main__" and "pytest" in sys.modules:
+    import pytest
+    pytest.skip("script-style smoke test (makes live OpenAI calls); run directly with python",
+                allow_module_level=True)
+
 print("=" * 60)
 print("CAUSAL MEMORY CORE - Basic Functionality Test")
 print("=" * 60)
@@ -31,6 +36,7 @@ try:
     # Use temporary database
     with tempfile.NamedTemporaryFile(delete=False, suffix=".db") as tmp:
         db_path = tmp.name
+    os.unlink(db_path)  # DuckDB cannot open an existing empty file
 
     # Check if OPENAI_API_KEY is set
     if not os.getenv("OPENAI_API_KEY"):

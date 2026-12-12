@@ -23,22 +23,45 @@ try:
     from starlette.requests import Request
     import uvicorn
 except ImportError:  # pragma: no cover - optional SSE deps
-    SseServerTransport = None
-    Starlette = None
-    Response = None
-    Request = None
+    SseServerTransport = None  # type: ignore[assignment,misc]
+    Starlette = None  # type: ignore[assignment,misc]
+    Response = None  # type: ignore[assignment,misc]
+    Request = None  # type: ignore[assignment,misc]
     Route = None
-    uvicorn = None
+    uvicorn = None  # type: ignore[assignment]
 
 from causal_memory_core import CausalMemoryCore
 from config import Config
+
+try:
+    from cmc_auth import CURRENT_PRINCIPAL, TOOL_ROLES
+except ImportError:  # pragma: no cover
+    from src.cmc_auth import CURRENT_PRINCIPAL, TOOL_ROLES
+
+# When served over HTTP (cmc_server), every tool call must carry an
+# authenticated principal. stdio (local, single-user) leaves this False.
+REQUIRE_AUTH = False
+
+
+def _principal():
+    """Authenticated agent for the current call (contextvar, then request scope)."""
+    agent = CURRENT_PRINCIPAL.get()
+    if agent is not None:
+        return agent
+    try:
+        req = server.request_context.request
+        if req is not None:
+            return req.scope.get("state", {}).get("cmc_agent")
+    except Exception:
+        pass
+    return None
 
 # Set up logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("causal-memory-mcp")
 
 # Create server instance
-server = Server(Config.MCP_SERVER_NAME)
+server = Server(Config.MCP_SERVER_NAME, version=Config.MCP_SERVER_VERSION)
 
 # Global memory core instance
 memory_core = None
@@ -60,7 +83,17 @@ Use add_event() after actions. Use query() before responding to complex requests
 
 @server.list_tools()
 async def handle_list_tools() -> list[types.Tool]:
-    """List available tools"""
+    """List the tools the caller is allowed to use."""
+    tools = _all_tools()
+    if not REQUIRE_AUTH:
+        return tools
+    agent = _principal()
+    if agent is None:
+        return []
+    return [t for t in tools if agent.can(TOOL_ROLES.get(t.name, "admin"))]
+
+
+def _all_tools() -> list[types.Tool]:
     return [
         types.Tool(
             name="add_event",
@@ -71,6 +104,10 @@ async def handle_list_tools() -> list[types.Tool]:
                     "effect": {
                         "type": "string",
                         "description": "Description of the event that occurred (the effect). Should be a clear, concise statement from the agent's perspective. The system will analyze this against recent events to detect causal relationships."
+                    },
+                    "idempotency_key": {
+                        "type": "string",
+                        "description": "Optional. Reuse the same key when retrying so the event is stored only once."
                     }
                 },
                 "required": ["effect"]
@@ -153,6 +190,17 @@ async def handle_call_tool(name: str, arguments: Optional[dict]) -> list[types.T
     
     if arguments is None:
         arguments = {}
+
+    if REQUIRE_AUTH:
+        agent = _principal()
+        required = TOOL_ROLES.get(name, "admin")
+        if agent is None:
+            return [types.TextContent(type="text", text="Error: unauthorized (no valid CMC token)")]
+        if not agent.can(required):
+            return [types.TextContent(
+                type="text",
+                text=f"Error: forbidden — agent '{agent.name}' has role '{agent.role}', tool '{name}' needs '{required}'",
+            )]
     
     try:
         if name == "add_event":
@@ -163,8 +211,18 @@ async def handle_call_tool(name: str, arguments: Optional[dict]) -> list[types.T
                     text="Error: 'effect' parameter is required"
                 )]
             
-            memory_core.add_event(effect)
-            logger.info(f"Added event to memory: {effect}")
+            idem = arguments.get("idempotency_key")
+            if idem:
+                stored = memory_core.add_event_once(effect, idem)
+            else:
+                memory_core.add_event(effect)
+                stored = True
+            if not stored:
+                return [types.TextContent(
+                    type="text",
+                    text=f"✓ Duplicate ignored (idempotency_key already used): {effect}",
+                )]
+            logger.info("Added event to memory (%d chars)", len(effect))
             return [types.TextContent(
                 type="text",
                 text=f"✓ Event logged to Causal Memory: {effect}\n\n[Remember: Query memory before your next complex response]"

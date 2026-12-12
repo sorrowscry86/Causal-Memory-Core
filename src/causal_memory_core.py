@@ -16,17 +16,33 @@ import duckdb
 import numpy as np
 from sentence_transformers import SentenceTransformer
 
-import sys as _sys
-_VCL2L_DIR = r"C:\Users\Wykeve\Projects\The Great Library\vcL2l"
-if _VCL2L_DIR not in _sys.path:
-    _sys.path.insert(0, _VCL2L_DIR)
+import threading
+
+# vcL2L: prefer the real library (set VCL2L_DIR to its folder), otherwise fall
+# back to the built-in make_ref so query_as_ref works in cloud deployments.
+_VCL2L_DIR = os.getenv(
+    "VCL2L_DIR", r"C:\Users\Wykeve\Projects\The Great Library\vcL2l"
+)
+if _VCL2L_DIR and os.path.isdir(_VCL2L_DIR) and _VCL2L_DIR not in sys.path:
+    sys.path.insert(0, _VCL2L_DIR)
 try:
     from vcl2l import make_ref as _make_ref, validate_chain as _validate_chain
     _VALIDATION_AVAILABLE = True
+    VCL2L_MODE = "library"
 except ImportError:
-    _make_ref = None
     _validate_chain = None
     _VALIDATION_AVAILABLE = False
+    try:
+        from vcl2l_compat import make_ref as _make_ref
+    except ImportError:  # pragma: no cover - package-style import
+        from src.vcl2l_compat import make_ref as _make_ref
+    VCL2L_MODE = "builtin"
+
+# Optional per-request agent attribution (set by the HTTP server).
+import contextvars
+CURRENT_AGENT: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "cmc_current_agent", default=None
+)
 
 
 logging.basicConfig(
@@ -40,7 +56,7 @@ try:
     from config import Config
 except ImportError:
     import config as config_mod
-    Config = config_mod.Config
+    Config = config_mod.Config  # type: ignore[misc]
 
 
 @dataclass
@@ -92,10 +108,14 @@ class CausalMemoryCore:
         self._embedding_cache: OrderedDict[str, List[float]] = OrderedDict()
         self._embedding_cache_size = embedding_cache_size
 
+        # One shared DuckDB connection; serialize access across threads.
+        self._lock = threading.RLock()
         self.conn: duckdb.DuckDBPyConnection = duckdb.connect(self.db_path)
         self._initialize_database()
 
         self.llm = llm_client or self._initialize_llm()
+        # "llm" = LLM causal judgments; "heuristic" = semantic soft-links only.
+        self.llm_mode = "llm" if self.llm else "heuristic"
         self.embedder = embedding_model or self._initialize_embedder()
 
         atexit.register(self.close)
@@ -119,7 +139,7 @@ class CausalMemoryCore:
         except Exception:
             pass
         self.conn.execute("CREATE TABLE IF NOT EXISTS _events_seq (val INTEGER)")
-        if not self.conn.execute("SELECT COUNT(*) FROM _events_seq").fetchone()[0]:
+        if not self.conn.execute("SELECT COUNT(*) FROM _events_seq").fetchone()[0]:  # type: ignore[index]
             self.conn.execute("INSERT INTO _events_seq VALUES (1)")
         try:
             self.conn.execute("INSTALL vss")
@@ -135,6 +155,7 @@ class CausalMemoryCore:
             ("access_count", "INTEGER"),
             ("last_accessed", "TIMESTAMP"),
             ("expires_at", "TIMESTAMP"),
+            ("agent", "VARCHAR"),
         ]:
             try:
                 self.conn.execute(f"ALTER TABLE events ADD COLUMN IF NOT EXISTS {col} {col_type}")
@@ -170,6 +191,10 @@ class CausalMemoryCore:
                 archive_reason VARCHAR NOT NULL
             )
         """)
+        try:
+            self.conn.execute("ALTER TABLE events_archive ADD COLUMN IF NOT EXISTS agent VARCHAR")
+        except Exception:
+            pass
 
     def _initialize_llm(self):
         api_key = os.getenv("OPENAI_API_KEY")
@@ -181,6 +206,12 @@ class CausalMemoryCore:
             except Exception:
                 logger.warning("Failed to instantiate OpenAI v1 client with base_url, falling back.")
         if not api_key:
+            if os.getenv("CMC_LLM_OPTIONAL", "").strip().lower() in ("1", "true", "yes"):
+                logger.warning(
+                    "OPENAI_API_KEY not set: running in HEURISTIC mode "
+                    "(semantic soft-links only, no LLM causal judgments)."
+                )
+                return None
             raise ValueError("OPENAI_API_KEY must be set to issue causal judgments")
         try:
             import openai as _openai
@@ -342,10 +373,10 @@ class CausalMemoryCore:
         self.conn.execute(
             "INSERT INTO events "
             "(event_id, timestamp, effect_text, embedding, cause_id, relationship_text, "
-            "vitality, access_count, last_accessed, expires_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "vitality, access_count, last_accessed, expires_at, agent) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [event_id, now, effect_text, embedding, cause_id, relationship_text,
-             1.0, 0, now, expires_at],
+             1.0, 0, now, expires_at, CURRENT_AGENT.get()],
         )
         return event_id
 
@@ -417,9 +448,9 @@ class CausalMemoryCore:
             self.conn.execute(
                 "INSERT INTO events_archive "
                 "(event_id, timestamp, effect_text, embedding, cause_id, relationship_text, "
-                "vitality, access_count, last_accessed, expires_at, archived_at, archive_reason) "
+                "vitality, access_count, last_accessed, expires_at, archived_at, archive_reason, agent) "
                 "SELECT event_id, timestamp, effect_text, embedding, cause_id, relationship_text, "
-                "vitality, access_count, last_accessed, expires_at, ?, 'vitality_expired' "
+                "vitality, access_count, last_accessed, expires_at, ?, 'vitality_expired', agent "
                 "FROM events WHERE event_id = ?",
                 [now, event_id],
             )
@@ -429,15 +460,15 @@ class CausalMemoryCore:
             "SELECT MIN(vitality), MAX(vitality), AVG(vitality), COUNT(*) FROM events"
         ).fetchone()
 
-        live_count = stats[3]
+        live_count = stats[3]  # type: ignore[index]
         return {
             "scanned": len(rows),
             "updated": len(updates),
             "archived": len(to_archive),
             "live_count": live_count,
-            "vitality_min": round(stats[0], 4) if live_count > 0 else None,
-            "vitality_max": round(stats[1], 4) if live_count > 0 else None,
-            "vitality_mean": round(stats[2], 4) if live_count > 0 else None,
+            "vitality_min": round(stats[0], 4) if live_count > 0 else None,  # type: ignore[index]
+            "vitality_max": round(stats[1], 4) if live_count > 0 else None,  # type: ignore[index]
+            "vitality_mean": round(stats[2], 4) if live_count > 0 else None,  # type: ignore[index]
         }
 
     def _get_event_by_id(self, event_id: int) -> Optional[Event]:
@@ -558,6 +589,63 @@ class CausalMemoryCore:
         chain_id = chain_wire.get("_chain_id", "unknown")
         return {"event_id": None, "extracted_text": event_text, "chain_id": chain_id}
 
+    def add_event_once(self, effect_text: str, idempotency_key: Optional[str] = None) -> bool:
+        """Add an event unless ``idempotency_key`` was already used.
+
+        Returns True if the event was stored, False if it was a duplicate
+        retry. Without a key this behaves exactly like ``add_event``.
+        """
+        if not idempotency_key:
+            self.add_event(effect_text)
+            return True
+        key = str(idempotency_key).strip()[:200]
+        if not key:
+            raise ValueError("idempotency_key cannot be blank")
+        with self._lock:
+            self.conn.execute(
+                "CREATE TABLE IF NOT EXISTS _idempotency ("
+                "key VARCHAR PRIMARY KEY, agent VARCHAR, created_at TIMESTAMP NOT NULL)"
+            )
+            scoped = f"{CURRENT_AGENT.get() or ''}:{key}"
+            if self.conn.execute(
+                "SELECT 1 FROM _idempotency WHERE key = ?", [scoped]
+            ).fetchone():
+                return False
+            self.add_event(effect_text)
+            self.conn.execute(
+                "INSERT INTO _idempotency VALUES (?, ?, ?)",
+                [scoped, CURRENT_AGENT.get(), datetime.now(timezone.utc)],
+            )
+            return True
+
+    def stats(self) -> dict:
+        """Counts and vitality summary for health/monitoring."""
+        with self._lock:
+            total = self.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]  # type: ignore[index]
+            linked = self.conn.execute(  # type: ignore[index]
+                "SELECT COUNT(*) FROM events WHERE cause_id IS NOT NULL"
+            ).fetchone()[0]
+            archived = self.conn.execute("SELECT COUNT(*) FROM events_archive").fetchone()[0]  # type: ignore[index]
+            agents = self.conn.execute(
+                "SELECT COALESCE(agent, '(unattributed)'), COUNT(*) FROM events "
+                "GROUP BY 1 ORDER BY 2 DESC"
+            ).fetchall()
+        return {
+            "total_events": total,
+            "linked_events": linked,
+            "orphan_events": total - linked,
+            "archived_events": archived,
+            "events_by_agent": {a: n for a, n in agents},
+        }
+
+    def ping(self) -> bool:
+        """Cheap database liveness probe."""
+        try:
+            with self._lock:
+                return self.conn.execute("SELECT 1").fetchone()[0] == 1  # type: ignore[index]
+        except Exception:
+            return False
+
     def close(self) -> None:
         try:
             self.conn.close()
@@ -566,3 +654,20 @@ class CausalMemoryCore:
 
     def __del__(self):
         self.close()
+
+
+def _locked(fn):
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            return fn(self, *args, **kwargs)
+        with lock:
+            return fn(self, *args, **kwargs)
+    return wrapper
+
+
+for _name in ("add_event", "query", "run_maintenance_sweep", "query_as_ref", "add_event_chain"):
+    setattr(CausalMemoryCore, _name, _locked(getattr(CausalMemoryCore, _name)))
