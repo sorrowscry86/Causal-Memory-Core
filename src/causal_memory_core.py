@@ -56,7 +56,7 @@ try:
     from config import Config
 except ImportError:
     import config as config_mod
-    Config = config_mod.Config
+    Config = config_mod.Config  # type: ignore[misc]
 
 
 @dataclass
@@ -139,7 +139,7 @@ class CausalMemoryCore:
         except Exception:
             pass
         self.conn.execute("CREATE TABLE IF NOT EXISTS _events_seq (val INTEGER)")
-        if not self.conn.execute("SELECT COUNT(*) FROM _events_seq").fetchone()[0]:
+        if not self.conn.execute("SELECT COUNT(*) FROM _events_seq").fetchone()[0]:  # type: ignore[index]
             self.conn.execute("INSERT INTO _events_seq VALUES (1)")
         try:
             self.conn.execute("INSTALL vss")
@@ -460,15 +460,15 @@ class CausalMemoryCore:
             "SELECT MIN(vitality), MAX(vitality), AVG(vitality), COUNT(*) FROM events"
         ).fetchone()
 
-        live_count = stats[3]
+        live_count = stats[3]  # type: ignore[index]
         return {
             "scanned": len(rows),
             "updated": len(updates),
             "archived": len(to_archive),
             "live_count": live_count,
-            "vitality_min": round(stats[0], 4) if live_count > 0 else None,
-            "vitality_max": round(stats[1], 4) if live_count > 0 else None,
-            "vitality_mean": round(stats[2], 4) if live_count > 0 else None,
+            "vitality_min": round(stats[0], 4) if live_count > 0 else None,  # type: ignore[index]
+            "vitality_max": round(stats[1], 4) if live_count > 0 else None,  # type: ignore[index]
+            "vitality_mean": round(stats[2], 4) if live_count > 0 else None,  # type: ignore[index]
         }
 
     def _get_event_by_id(self, event_id: int) -> Optional[Event]:
@@ -621,11 +621,11 @@ class CausalMemoryCore:
     def stats(self) -> dict:
         """Counts and vitality summary for health/monitoring."""
         with self._lock:
-            total = self.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
-            linked = self.conn.execute(
+            total = self.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]  # type: ignore[index]
+            linked = self.conn.execute(  # type: ignore[index]
                 "SELECT COUNT(*) FROM events WHERE cause_id IS NOT NULL"
             ).fetchone()[0]
-            archived = self.conn.execute("SELECT COUNT(*) FROM events_archive").fetchone()[0]
+            archived = self.conn.execute("SELECT COUNT(*) FROM events_archive").fetchone()[0]  # type: ignore[index]
             agents = self.conn.execute(
                 "SELECT COALESCE(agent, '(unattributed)'), COUNT(*) FROM events "
                 "GROUP BY 1 ORDER BY 2 DESC"
@@ -642,7 +642,7 @@ class CausalMemoryCore:
         """Cheap database liveness probe."""
         try:
             with self._lock:
-                return self.conn.execute("SELECT 1").fetchone()[0] == 1
+                return self.conn.execute("SELECT 1").fetchone()[0] == 1  # type: ignore[index]
         except Exception:
             return False
 

@@ -139,7 +139,7 @@ async def _maintenance_loop() -> None:
         if STATE.core is None:
             continue
         try:
-            STATE.last_maintenance = await asyncio.to_thread(STATE.core.run_maintenance_sweep)
+            STATE.last_maintenance = await asyncio.to_thread(_core().run_maintenance_sweep)
             STATE.last_maintenance_at = time.time()
             STATE.last_maintenance_error = None
             logger.info("Scheduled maintenance: %s", STATE.last_maintenance)
@@ -167,9 +167,10 @@ async def lifespan(app: FastAPI):
     db_path = os.getenv("DB_PATH", Config.DB_PATH)
     os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
     logger.info("Opening memory at %s", db_path)
-    STATE.core = await asyncio.to_thread(CausalMemoryCore, db_path)
-    mcp_server.memory_core = STATE.core
-    logger.info("Memory core ready (causal mode: %s, vcL2L: %s)", STATE.core.llm_mode, VCL2L_MODE)
+    core = await asyncio.to_thread(CausalMemoryCore, db_path)
+    STATE.core = core
+    mcp_server.memory_core = core
+    logger.info("Memory core ready (causal mode: %s, vcL2L: %s)", core.llm_mode, VCL2L_MODE)
     maint = asyncio.create_task(_maintenance_loop())
     async with SESSION_MANAGER.run():
         try:
@@ -202,6 +203,13 @@ if _origins:
         allow_headers=["Authorization", "X-API-Key", "Content-Type", "Mcp-Session-Id",
                        "Mcp-Protocol-Version"],
     )
+
+
+def _core() -> CausalMemoryCore:
+    core = STATE.core
+    if core is None:
+        raise HTTPException(status_code=503, detail="memory core not ready")
+    return core
 
 
 def _require(request: Request, role: str) -> Agent:
@@ -246,14 +254,15 @@ async def root():
 
 @app.get("/health")
 async def health():
-    db_ok = STATE.core is not None and STATE.core.ping()
+    core = STATE.core
+    db_ok = core is not None and core.ping()
     auth_ok = STATE.auth is not None and STATE.auth.configured
     body = {
         "status": "ok" if (db_ok and auth_ok) else "degraded",
         "version": VERSION,
         "database": "ok" if db_ok else "unavailable",
         "auth": "configured" if auth_ok else (STATE.auth_error or "unavailable"),
-        "causal_mode": STATE.core.llm_mode if STATE.core else None,
+        "causal_mode": core.llm_mode if core is not None else None,
         "vcl2l": VCL2L_MODE,
         "uptime_s": int(time.time() - STATE.started_at),
         "last_maintenance_error": STATE.last_maintenance_error,
@@ -273,7 +282,7 @@ async def whoami(request: Request):
 async def add_event(request: Request, body: EventIn):
     agent = _require(request, "write")
     try:
-        stored = await asyncio.to_thread(STATE.core.add_event_once, body.effect_text,
+        stored = await asyncio.to_thread(_core().add_event_once, body.effect_text,
                                          body.idempotency_key)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -284,7 +293,7 @@ async def add_event(request: Request, body: EventIn):
 async def query(request: Request, body: QueryIn):
     _require(request, "read")
     try:
-        narrative = await asyncio.to_thread(STATE.core.query, body.query)
+        narrative = await asyncio.to_thread(_core().query, body.query)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     return {"success": True, "narrative": narrative}
@@ -293,13 +302,13 @@ async def query(request: Request, body: QueryIn):
 @app.post("/query_as_ref")
 async def query_as_ref(request: Request, body: QueryRefIn):
     _require(request, "read")
-    return await asyncio.to_thread(STATE.core.query_as_ref, body.query, body.ref_id)
+    return await asyncio.to_thread(_core().query_as_ref, body.query, body.ref_id)
 
 
 @app.post("/event_chain")
 async def event_chain(request: Request, body: ChainIn):
     _require(request, "write")
-    result = await asyncio.to_thread(STATE.core.add_event_chain, body.chain)
+    result = await asyncio.to_thread(_core().add_event_chain, body.chain)
     if isinstance(result, dict) and result.get("error"):
         return JSONResponse(result, status_code=400)
     return result
@@ -308,7 +317,7 @@ async def event_chain(request: Request, body: ChainIn):
 @app.post("/maintenance")
 async def maintenance(request: Request):
     _require(request, "admin")
-    result = await asyncio.to_thread(STATE.core.run_maintenance_sweep)
+    result = await asyncio.to_thread(_core().run_maintenance_sweep)
     STATE.last_maintenance, STATE.last_maintenance_at = result, time.time()
     return result
 
@@ -316,9 +325,9 @@ async def maintenance(request: Request):
 @app.get("/stats")
 async def stats(request: Request):
     _require(request, "read")
-    data = await asyncio.to_thread(STATE.core.stats)
+    data = await asyncio.to_thread(_core().stats)
     data.update({
-        "causal_mode": STATE.core.llm_mode,
+        "causal_mode": _core().llm_mode,
         "last_maintenance": STATE.last_maintenance,
         "last_maintenance_at": STATE.last_maintenance_at,
         "agents_configured": STATE.auth.agent_names if STATE.auth else [],

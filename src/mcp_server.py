@@ -23,12 +23,12 @@ try:
     from starlette.requests import Request
     import uvicorn
 except ImportError:  # pragma: no cover - optional SSE deps
-    SseServerTransport = None
-    Starlette = None
-    Response = None
-    Request = None
+    SseServerTransport = None  # type: ignore[assignment,misc]
+    Starlette = None  # type: ignore[assignment,misc]
+    Response = None  # type: ignore[assignment,misc]
+    Request = None  # type: ignore[assignment,misc]
     Route = None
-    uvicorn = None
+    uvicorn = None  # type: ignore[assignment]
 
 from causal_memory_core import CausalMemoryCore
 from config import Config

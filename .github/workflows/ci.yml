@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.10", "3.11"]
+        python-version: ["3.10", "3.11", "3.12"]
     steps:
     - name: 📥 Checkout code
       uses: actions/checkout@v4
@@ -36,7 +36,7 @@ jobs:
     - name: 🔧 Install dependencies
       run: |
         python -m pip install --upgrade pip
-        pip install -r requirements.txt
+        pip install -r requirements.txt -c constraints.txt
         pip install -r requirements-dev.txt
 
     - name: 🎯 Lint with flake8
@@ -49,12 +49,16 @@ jobs:
         mypy src/ --ignore-missing-imports
 
     - name: 🧪 Run unit tests
+      env:
+        PYTHONPATH: ${{ github.workspace }}/src:${{ github.workspace }}
       run: |
         python -m pytest tests/test_*.py -v
       env:
         OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
 
     - name: 🔗 Run E2E tests
+      env:
+        PYTHONPATH: ${{ github.workspace }}/src:${{ github.workspace }}
       run: |
         python -m pytest tests/e2e/ -v
       env:
@@ -70,10 +74,10 @@ jobs:
       uses: actions/setup-python@v5
       with:
         python-version: ${{ env.PYTHON_VERSION }}
-    - name: 🛡️ Run safety check
+    - name: 🛡️ Audit dependencies (pip-audit)
       run: |
-        pip install safety
-        safety check --ignore 70612
+        pip install pip-audit
+        pip-audit -r requirements.txt
     - name: 🔍 Run bandit security linter
       run: |
         pip install bandit
@@ -99,13 +103,17 @@ jobs:
       with:
         context: .
         push: false
-        tags: causal-memory-core:1.1.1
+        tags: causal-memory-core:ci
+        load: true
         cache-from: type=gha
         cache-to: type=gha,mode=max
-    - name: 🧪 Test Docker image basic functionality
+    - name: 🧪 Boot image and probe /health (fail closed without keys)
       run: |
-        echo "Testing Docker image creation and basic imports..."
-        docker images causal-memory-core:1.1.1
+        docker run -d --name cmc -p 8000:8000 causal-memory-core:ci
+        for i in $(seq 1 60); do curl -fs localhost:8000/health && break; sleep 2; done
+        curl -fs localhost:8000/health | grep -q '"database":"ok"'
+        test "$(curl -s -o /dev/null -w '%{http_code}' -X POST localhost:8000/query -H 'Content-Type: application/json' -d '{"query":"x"}')" = "503"
+        docker logs cmc | tail -20
 
   performance:
     name: ⚡ Performance Validation
@@ -123,11 +131,12 @@ jobs:
     - name: 🔧 Install dependencies
       run: |
         python -m pip install --upgrade pip
-        pip install -r requirements.txt
+        pip install torch --index-url https://download.pytorch.org/whl/cpu
+        pip install -r requirements.txt -c constraints.txt
         pip install psutil
     - name: 🏃‍♂️ Run performance benchmarks
       run: |
-        python quick_benchmark.py
+        python scripts/quick_benchmark.py
       env:
         OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
 
