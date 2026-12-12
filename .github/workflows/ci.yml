@@ -51,19 +51,17 @@ jobs:
         mypy src/ --ignore-missing-imports
 
     - name: 🧪 Run unit tests
-      env:
-        PYTHONPATH: ${{ github.workspace }}/src:${{ github.workspace }}
       run: |
         python -m pytest tests/test_*.py -v
       env:
+        PYTHONPATH: ${{ github.workspace }}/src:${{ github.workspace }}
         OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
 
     - name: 🔗 Run E2E tests
-      env:
-        PYTHONPATH: ${{ github.workspace }}/src:${{ github.workspace }}
       run: |
         python -m pytest tests/e2e/ -v
       env:
+        PYTHONPATH: ${{ github.workspace }}/src:${{ github.workspace }}
         OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
 
   security:
