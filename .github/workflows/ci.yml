@@ -149,8 +149,8 @@ jobs:
     - name: 🎉 All checks passed
       run: |
         echo "✅ All CI/CD checks passed!"
-        echo "🐳 Docker image: causal-memory-core:1.1.1"
-        echo "📦 Version: 1.1.1"
+        echo "🐳 Docker image: causal-memory-core:1.3.0"
+        echo "📦 Version: 1.3.0"
         echo "🔧 Ready for deployment!"
 
   notify:
@@ -162,7 +162,7 @@ jobs:
     - name: 💬 Success notification
       if: needs.test.result == 'success' && needs.security.result == 'success' && needs.docker.result == 'success'
       run: |
-        echo "✅ Causal Memory Core v1.1.1 - All tests passed!"
+        echo "✅ Causal Memory Core v1.3.0 - All tests passed!"
         echo "🔒 Security: Passed"
         echo "🐳 Docker: Build successful"
         echo "⚡ Performance: Validated"
