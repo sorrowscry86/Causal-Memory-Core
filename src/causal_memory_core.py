@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-"""Causal Memory Core v1.2.0 — vitality-based forgetting algorithm."""
+"""Causal Memory Core v1.4.0 — vitality-based forgetting, SQL vector search,
+self-healing embedding migrations and verified snapshots."""
 
 import atexit
 import logging
@@ -14,7 +15,15 @@ from typing import Any, List, Optional
 
 import duckdb
 import numpy as np
-from sentence_transformers import SentenceTransformer
+
+try:
+    from cmc_embeddings import embedder_dim as _embedder_dim, load_embedder as _load_embedder
+except ImportError:  # pragma: no cover - package-style import
+    from src.cmc_embeddings import embedder_dim as _embedder_dim, load_embedder as _load_embedder
+
+# Backwards-compatible factory name (tests patch ``SentenceTransformer``).
+# Dispatches to model2vec or sentence-transformers by model name.
+SentenceTransformer = _load_embedder
 
 import threading
 
@@ -89,7 +98,13 @@ class CausalMemoryCore:
             similarity_threshold if similarity_threshold is not None
             else self.config.SIMILARITY_THRESHOLD
         )
-        self.soft_link_threshold = 0.85
+        # An explicit threshold keeps the legacy single-threshold behaviour.
+        self.cause_candidate_threshold = (
+            similarity_threshold if similarity_threshold is not None
+            else getattr(self.config, 'CAUSE_CANDIDATE_THRESHOLD', self.similarity_threshold)
+        )
+        self.soft_link_threshold = getattr(self.config, 'SOFT_LINK_THRESHOLD', 0.85)
+        self.last_migration: Optional[dict] = None
         self.max_potential_causes = (
             max_potential_causes if max_potential_causes is not None
             else self.config.MAX_POTENTIAL_CAUSES
@@ -117,6 +132,7 @@ class CausalMemoryCore:
         # "llm" = LLM causal judgments; "heuristic" = semantic soft-links only.
         self.llm_mode = "llm" if self.llm else "heuristic"
         self.embedder = embedding_model or self._initialize_embedder()
+        self._reconcile_embeddings()
 
         atexit.register(self.close)
 
@@ -141,11 +157,10 @@ class CausalMemoryCore:
         self.conn.execute("CREATE TABLE IF NOT EXISTS _events_seq (val INTEGER)")
         if not self.conn.execute("SELECT COUNT(*) FROM _events_seq").fetchone()[0]:  # type: ignore[index]
             self.conn.execute("INSERT INTO _events_seq VALUES (1)")
-        try:
-            self.conn.execute("INSTALL vss")
-            self.conn.execute("LOAD vss")
-        except Exception:
-            pass
+        # Key/value metadata (embedding model, backup/maintenance bookkeeping).
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS _cmc_meta (key VARCHAR PRIMARY KEY, value VARCHAR)"
+        )
 
         # Vitality columns — idempotent via IF NOT EXISTS
         # DuckDB does not support ADD COLUMN with NOT NULL/DEFAULT constraints,
@@ -226,8 +241,90 @@ class CausalMemoryCore:
             from openai import OpenAI as OpenAIClient
             return OpenAIClient(api_key=api_key)
 
-    def _initialize_embedder(self) -> SentenceTransformer:
+    def _initialize_embedder(self) -> Any:
         return SentenceTransformer(self.embedding_model_name)
+
+    # ------------------------------------------------------------------
+    # Metadata + self-healing embedding migration
+    # ------------------------------------------------------------------
+    def get_meta(self, key: str) -> Optional[str]:
+        with self._lock:
+            row = self.conn.execute("SELECT value FROM _cmc_meta WHERE key = ?", [key]).fetchone()
+        return row[0] if row else None
+
+    def set_meta(self, key: str, value: Optional[str]) -> None:
+        with self._lock:
+            self.conn.execute("DELETE FROM _cmc_meta WHERE key = ?", [key])
+            if value is not None:
+                self.conn.execute("INSERT INTO _cmc_meta VALUES (?, ?)", [key, str(value)])
+
+    def _encode_many(self, texts: List[str]) -> List[List[float]]:
+        out: List[List[float]] = []
+        batch = 256
+        for i in range(0, len(texts), batch):
+            chunk = texts[i:i + batch]
+            vecs = self.embedder.encode(chunk)
+            for v in vecs:
+                out.append(v.tolist() if hasattr(v, "tolist") else list(v))
+        return out
+
+    def _reconcile_embeddings(self) -> None:
+        """Re-embed stored rows when the embedding model/dimension changed.
+
+        Detection: stored model name in ``_cmc_meta`` differs, or any row's
+        vector length differs from the live model. Healing: re-encode the
+        stored text in place (live + archive) in one transaction; text,
+        links, vitality and history are untouched. Skipped for test doubles
+        whose dimension cannot be determined.
+        """
+        dim = _embedder_dim(self.embedder)
+        if dim is None:
+            return
+        with self._lock:
+            stored_model = self.get_meta("embedding_model")
+            mismatched = 0
+            for table in ("events", "events_archive"):
+                mismatched += self.conn.execute(  # type: ignore[index]
+                    f"SELECT COUNT(*) FROM {table} WHERE len(embedding) <> ?", [dim]
+                ).fetchone()[0]
+            model_changed = stored_model is not None and stored_model != self.embedding_model_name
+            if not mismatched and not model_changed:
+                if stored_model is None:
+                    self.set_meta("embedding_model", self.embedding_model_name)
+                    self.set_meta("embedding_dim", str(dim))
+                return
+            started = datetime.now(timezone.utc)
+            counts = {}
+            self.conn.execute("BEGIN TRANSACTION")
+            try:
+                for table in ("events", "events_archive"):
+                    rows = self.conn.execute(
+                        f"SELECT event_id, effect_text FROM {table} ORDER BY event_id"
+                    ).fetchall()
+                    vectors = self._encode_many([r[1] for r in rows]) if rows else []
+                    for (event_id, _), vec in zip(rows, vectors):
+                        self.conn.execute(
+                            f"UPDATE {table} SET embedding = ? WHERE event_id = ?", [vec, event_id]
+                        )
+                    counts[table] = len(rows)
+                self.conn.execute("DELETE FROM _cmc_meta WHERE key IN ('embedding_model', 'embedding_dim')")
+                self.conn.execute("INSERT INTO _cmc_meta VALUES ('embedding_model', ?)", [self.embedding_model_name])
+                self.conn.execute("INSERT INTO _cmc_meta VALUES ('embedding_dim', ?)", [str(dim)])
+                self.conn.execute("COMMIT")
+            except Exception:
+                self.conn.execute("ROLLBACK")
+                logger.exception("Embedding migration failed; data left unchanged")
+                raise
+            self._embedding_cache.clear()
+            self.last_migration = {
+                "from_model": stored_model or "unknown (legacy)",
+                "to_model": self.embedding_model_name,
+                "dim": dim,
+                "reembedded": counts,
+                "at": started.isoformat(),
+            }
+            self.set_meta("last_migration", str(self.last_migration))
+            logger.warning("Embedding migration complete: %s", self.last_migration)
 
     def _get_cached_embedding(self, text: str) -> List[float]:
         if text in self._embedding_cache:
@@ -302,28 +399,27 @@ class CausalMemoryCore:
         embedding: List[float],
         effect_text: str,
     ) -> List[tuple[Event, float]]:
+        """Shortlist recent events by cosine similarity, computed in DuckDB."""
         threshold_time = datetime.now(timezone.utc) - timedelta(hours=self.time_decay_hours)
         rows = self.conn.execute(
-            "SELECT event_id, timestamp, effect_text, embedding, cause_id, relationship_text "
-            "FROM events WHERE timestamp > ? ORDER BY timestamp DESC LIMIT 50",
-            [threshold_time],
+            """
+            WITH recent AS (
+                SELECT event_id, timestamp, effect_text, embedding, cause_id, relationship_text
+                FROM events WHERE timestamp > ? ORDER BY timestamp DESC LIMIT 50
+            ), scored AS (
+                SELECT *, list_cosine_similarity(embedding, ?::DOUBLE[]) AS sim
+                FROM recent WHERE len(embedding) = ? AND effect_text <> ?
+            )
+            SELECT event_id, timestamp, effect_text, embedding, cause_id, relationship_text, sim
+            FROM scored
+            WHERE sim IS NOT NULL AND NOT isnan(sim) AND sim >= ?
+            ORDER BY round(sim, 9) DESC, timestamp DESC, event_id ASC
+            LIMIT ?
+            """,
+            [threshold_time, list(embedding), len(embedding), effect_text,
+             self.cause_candidate_threshold, self.max_potential_causes],
         ).fetchall()
-        if not rows:
-            return []
-        candidates: List[tuple[Event, float]] = []
-        eff_np = np.array(embedding, dtype=float)
-        for row in rows:
-            emb = np.array(row[3], dtype=float)
-            if row[2] == effect_text:
-                continue
-            denom = np.linalg.norm(eff_np) * np.linalg.norm(emb)
-            if denom == 0:
-                continue
-            sim = float(np.dot(eff_np, emb) / denom)
-            if sim >= self.similarity_threshold:
-                candidates.append((Event(*row), sim))
-        candidates.sort(key=lambda pair: (pair[1], pair[0].timestamp), reverse=True)
-        return candidates[: self.max_potential_causes]
+        return [(Event(*row[:6]), float(row[6])) for row in rows]
 
     def _judge_causality(self, cause_event: Event, effect_text: str) -> Optional[str]:
         if not self.llm:
@@ -480,29 +576,26 @@ class CausalMemoryCore:
         return Event(*row) if row else None
 
     def _find_most_relevant_event(self, embedding: List[float]) -> Optional[Event]:
-        rows = self.conn.execute(
-            "SELECT event_id, timestamp, effect_text, embedding, cause_id, relationship_text, vitality "
-            "FROM events"
-        ).fetchall()
-        best_score = -1.0
-        best_event: Optional[Event] = None
-        query_vec = np.array(embedding, dtype=float)
-        for row in rows:
-            emb = np.array(row[3], dtype=float)
-            denom = np.linalg.norm(query_vec) * np.linalg.norm(emb)
-            if denom == 0:
-                continue
-            sim = float(np.dot(query_vec, emb) / denom)
-            vitality = row[6] if row[6] is not None else 1.0
-            final_score = sim * (0.7 + 0.3 * vitality)
-            row_ts = row[1].replace(tzinfo=None) if row[1].tzinfo else row[1]
-            best_ts = best_event.timestamp.replace(tzinfo=None) if best_event and best_event.timestamp.tzinfo else (best_event.timestamp if best_event else None)
-            newer = best_event and row_ts > best_ts
-            if (final_score > best_score) or (final_score == best_score and newer):
-                best_score = final_score
-                best_event = Event(row[0], row[1], row[2], row[3], row[4], row[5])
-        if best_event and best_score >= self.similarity_threshold:
-            return best_event
+        """Best anchor by similarity x vitality, ranked inside DuckDB."""
+        row = self.conn.execute(
+            """
+            WITH scored AS (
+                SELECT event_id, timestamp, effect_text, embedding, cause_id, relationship_text,
+                       list_cosine_similarity(embedding, ?::DOUBLE[]) AS sim,
+                       COALESCE(vitality, 1.0) AS vit
+                FROM events WHERE len(embedding) = ?
+            )
+            SELECT event_id, timestamp, effect_text, embedding, cause_id, relationship_text,
+                   sim * (0.7 + 0.3 * vit) AS score
+            FROM scored
+            WHERE sim IS NOT NULL AND NOT isnan(sim)
+            ORDER BY round(score, 9) DESC, timestamp DESC, event_id DESC
+            LIMIT 1
+            """,
+            [list(embedding), len(embedding)],
+        ).fetchone()
+        if row and float(row[6]) >= self.similarity_threshold:
+            return Event(*row[:6])
         return None
 
     def _build_causal_chain(self, anchor: Event) -> List[Event]:
@@ -635,6 +728,7 @@ class CausalMemoryCore:
             "linked_events": linked,
             "orphan_events": total - linked,
             "archived_events": archived,
+            "embedding_model": self.embedding_model_name,
             "events_by_agent": {a: n for a, n in agents},
         }
 
@@ -646,7 +740,40 @@ class CausalMemoryCore:
         except Exception:
             return False
 
+    def snapshot_to(self, dest_path: str) -> dict:
+        """Write a consistent, standalone copy of the database to ``dest_path``.
+
+        Uses ``COPY FROM DATABASE`` under the core lock, so the snapshot is
+        transactionally consistent while the live DB stays open.
+        """
+        if os.path.exists(dest_path):
+            raise FileExistsError(dest_path)
+        alias = "cmc_snap"
+        with self._lock:
+            self.conn.execute("CHECKPOINT")
+            current = self.conn.execute("SELECT current_database()").fetchone()[0]  # type: ignore[index]
+            self.conn.execute(f"ATTACH '{dest_path}' AS {alias}")
+            try:
+                self.conn.execute(f'COPY FROM DATABASE "{current}" TO {alias}')
+                counts = {
+                    t: self.conn.execute(f"SELECT COUNT(*) FROM {alias}.{t}").fetchone()[0]  # type: ignore[index]
+                    for t in ("events", "events_archive")
+                }
+                live = {
+                    t: self.conn.execute(f'SELECT COUNT(*) FROM "{current}".{t}').fetchone()[0]  # type: ignore[index]
+                    for t in ("events", "events_archive")
+                }
+            finally:
+                self.conn.execute(f"DETACH {alias}")
+        if counts != live:
+            raise RuntimeError(f"snapshot verification failed: snapshot {counts} != live {live}")
+        return {"path": dest_path, "counts": counts, "bytes": os.path.getsize(dest_path)}
+
     def close(self) -> None:
+        try:
+            self.conn.execute("CHECKPOINT")
+        except Exception:
+            pass
         try:
             self.conn.close()
         except Exception:

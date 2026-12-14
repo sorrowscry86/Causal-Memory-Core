@@ -29,8 +29,8 @@ class TestConfig(unittest.TestCase):
                 self.assertEqual(Config.DB_PATH, 'causal_memory.db')
                 
                 # Test default embedding model settings
-                self.assertEqual(Config.EMBEDDING_MODEL, 'all-MiniLM-L6-v2')
-                self.assertEqual(Config.EMBEDDING_DIMENSION, 384)
+                self.assertEqual(Config.EMBEDDING_MODEL, 'minishlab/blink-8M')
+                self.assertEqual(Config.EMBEDDING_DIMENSION, 256)
                 
                 # Test default LLM settings
                 self.assertIsNone(Config.OPENAI_API_KEY)
@@ -39,12 +39,14 @@ class TestConfig(unittest.TestCase):
                 
                 # Test default search settings
                 self.assertEqual(Config.MAX_POTENTIAL_CAUSES, 5)
-                self.assertEqual(Config.SIMILARITY_THRESHOLD, 0.5)
+                self.assertEqual(Config.SIMILARITY_THRESHOLD, 0.25)
+                self.assertEqual(Config.CAUSE_CANDIDATE_THRESHOLD, 0.15)
+                self.assertEqual(Config.SOFT_LINK_THRESHOLD, 0.85)
                 self.assertEqual(Config.TIME_DECAY_HOURS, 24)
                 
                 # Test default MCP server settings
                 self.assertEqual(Config.MCP_SERVER_NAME, 'causal-memory-core')
-                self.assertEqual(Config.MCP_SERVER_VERSION, '1.3.0')
+                self.assertEqual(Config.MCP_SERVER_VERSION, '1.4.0')
 
     def test_environment_variable_loading(self):
         """Test that Config correctly loads values from environment vars"""
@@ -224,7 +226,7 @@ class TestConfig(unittest.TestCase):
         importlib.reload(config)
         Config = config.Config
         
-        self.assertEqual(Config.EMBEDDING_DIMENSION, 384)
+        self.assertEqual(Config.EMBEDDING_DIMENSION, 256)
         
         # It should not be affected by environment variables
         with patch.dict(os.environ, {'EMBEDDING_DIMENSION': '512'}, clear=True):
@@ -233,7 +235,7 @@ class TestConfig(unittest.TestCase):
             Config = config.Config
             
             # Still the hardcoded value
-            self.assertEqual(Config.EMBEDDING_DIMENSION, 384)
+            self.assertEqual(Config.EMBEDDING_DIMENSION, 256)
 
 
 if __name__ == '__main__':

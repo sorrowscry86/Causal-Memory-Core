@@ -42,6 +42,7 @@ from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 from fastapi.responses import JSONResponse  # noqa: E402
 from pydantic import BaseModel, Field  # noqa: E402
 
+import cmc_backup  # noqa: E402
 import mcp_server  # noqa: E402
 from causal_memory_core import CURRENT_AGENT, VCL2L_MODE, CausalMemoryCore  # noqa: E402
 from cmc_auth import (  # noqa: E402
@@ -71,6 +72,10 @@ class _State:
     last_maintenance: Optional[dict] = None
     last_maintenance_at: Optional[float] = None
     last_maintenance_error: Optional[str] = None
+    last_backup: Optional[dict] = None
+    last_backup_at: Optional[float] = None
+    last_backup_error: Optional[str] = None
+    backup_running: bool = False
 
 
 STATE = _State()
@@ -130,22 +135,77 @@ def _authenticate(headers) -> tuple[Optional[Agent], Optional[tuple[int, str]]]:
 # --------------------------------------------------------------------------
 # Background maintenance (self-healing: vitality decay + archiving)
 # --------------------------------------------------------------------------
-async def _maintenance_loop() -> None:
-    interval_h = float(os.getenv("MAINTENANCE_INTERVAL_HOURS", Config.MAINTENANCE_INTERVAL_HOURS))
-    if interval_h <= 0:
-        return
+def _meta_float(key: str) -> Optional[float]:
+    try:
+        value = _core().get_meta(key)
+        return float(value) if value else None
+    except Exception:
+        return None
+
+
+def _run_maintenance_now() -> dict:
+    result = _core().run_maintenance_sweep()
+    STATE.last_maintenance, STATE.last_maintenance_at = result, time.time()
+    STATE.last_maintenance_error = None
+    _core().set_meta("last_maintenance_at", str(STATE.last_maintenance_at))
+    return result
+
+
+def _run_backup_now() -> dict:
+    if STATE.backup_running:
+        raise RuntimeError("backup already running")
+    STATE.backup_running = True
+    try:
+        result = cmc_backup.run_backup(
+            _core(), keep=int(os.getenv("BACKUP_KEEP", Config.BACKUP_KEEP)),
+            s3=cmc_backup.S3Target.from_env(),
+        )
+        STATE.last_backup, STATE.last_backup_at = result, time.time()
+        STATE.last_backup_error = None
+        _core().set_meta("last_backup_at", str(STATE.last_backup_at))
+        _core().set_meta("last_backup", json.dumps(result))
+        _core().set_meta("last_backup_error", None)
+        logger.info("Backup complete: %s", result)
+        return result
+    except Exception as exc:
+        STATE.last_backup_error = f"{type(exc).__name__}: {exc}"
+        with contextlib.suppress(Exception):
+            _core().set_meta("last_backup_error", STATE.last_backup_error)
+        logger.exception("Backup failed")
+        raise
+    finally:
+        STATE.backup_running = False
+
+
+async def _scheduler_loop() -> None:
+    """Run maintenance and backups when due.
+
+    Due-ness is computed from timestamps persisted in the database, so a
+    restart, redeploy or serverless sleep never silently skips a run: the
+    first tick after boot catches up on anything overdue.
+    """
+    maint_h = float(os.getenv("MAINTENANCE_INTERVAL_HOURS", Config.MAINTENANCE_INTERVAL_HOURS))
+    backup_h = float(os.getenv("BACKUP_INTERVAL_HOURS", Config.BACKUP_INTERVAL_HOURS))
+    tick = float(os.getenv("CMC_SCHEDULER_TICK_S", "300"))
+    await asyncio.sleep(float(os.getenv("CMC_SCHEDULER_INITIAL_DELAY_S", "20")))
     while True:
-        await asyncio.sleep(interval_h * 3600)
-        if STATE.core is None:
-            continue
-        try:
-            STATE.last_maintenance = await asyncio.to_thread(_core().run_maintenance_sweep)
-            STATE.last_maintenance_at = time.time()
-            STATE.last_maintenance_error = None
-            logger.info("Scheduled maintenance: %s", STATE.last_maintenance)
-        except Exception as exc:  # keep looping; surface on /health
-            STATE.last_maintenance_error = str(exc)
-            logger.exception("Scheduled maintenance failed")
+        now = time.time()
+        if STATE.core is not None:
+            if maint_h > 0:
+                last = STATE.last_maintenance_at or _meta_float("last_maintenance_at") or 0
+                if now - last >= maint_h * 3600:
+                    try:
+                        result = await asyncio.to_thread(_run_maintenance_now)
+                        logger.info("Scheduled maintenance: %s", result)
+                    except Exception as exc:
+                        STATE.last_maintenance_error = str(exc)
+                        logger.exception("Scheduled maintenance failed")
+            if backup_h > 0 and not STATE.backup_running:
+                last = STATE.last_backup_at or _meta_float("last_backup_at") or 0
+                if now - last >= backup_h * 3600:
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(_run_backup_now)
+        await asyncio.sleep(tick)
 
 
 # --------------------------------------------------------------------------
@@ -171,7 +231,13 @@ async def lifespan(app: FastAPI):
     STATE.core = core
     mcp_server.memory_core = core
     logger.info("Memory core ready (causal mode: %s, vcL2L: %s)", core.llm_mode, VCL2L_MODE)
-    maint = asyncio.create_task(_maintenance_loop())
+    STATE.last_backup_at = _meta_float("last_backup_at")
+    STATE.last_maintenance_at = _meta_float("last_maintenance_at")
+    with contextlib.suppress(Exception):
+        STATE.last_backup_error = core.get_meta("last_backup_error")
+        raw = core.get_meta("last_backup")
+        STATE.last_backup = json.loads(raw) if raw else None
+    maint = asyncio.create_task(_scheduler_loop())
     async with SESSION_MANAGER.run():
         try:
             yield
@@ -252,6 +318,12 @@ async def root():
     }
 
 
+def _iso(ts: Optional[float]) -> Optional[str]:
+    if not ts:
+        return None
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+
 @app.get("/health")
 async def health():
     core = STATE.core
@@ -265,7 +337,12 @@ async def health():
         "causal_mode": core.llm_mode if core is not None else None,
         "vcl2l": VCL2L_MODE,
         "uptime_s": int(time.time() - STATE.started_at),
+        "embedding_model": core.embedding_model_name if core is not None else None,
         "last_maintenance_error": STATE.last_maintenance_error,
+        "last_backup_at": _iso(STATE.last_backup_at),
+        "last_backup_error": STATE.last_backup_error,
+        "offsite_backup": cmc_backup.S3Target.from_env() is not None,
+        "migration": core.last_migration if core is not None else None,
     }
     # 503 when the DB is down so Railway restarts/rolls back; auth problems
     # keep the container up (fail-closed) but are reported loudly.
@@ -317,9 +394,31 @@ async def event_chain(request: Request, body: ChainIn):
 @app.post("/maintenance")
 async def maintenance(request: Request):
     _require(request, "admin")
-    result = await asyncio.to_thread(_core().run_maintenance_sweep)
-    STATE.last_maintenance, STATE.last_maintenance_at = result, time.time()
-    return result
+    return await asyncio.to_thread(_run_maintenance_now)
+
+
+@app.post("/backup")
+async def backup_now(request: Request):
+    _require(request, "admin")
+    try:
+        return await asyncio.to_thread(_run_backup_now)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409 if "already running" in str(exc) else 500,
+                            detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"{type(exc).__name__}: {exc}")
+
+
+@app.get("/backup/latest")
+async def backup_latest(request: Request):
+    """Download the newest verified snapshot (gzip'd DuckDB file)."""
+    _require(request, "admin")
+    from fastapi.responses import FileResponse
+    snaps = cmc_backup.list_snapshots(cmc_backup.backup_dir_for(_core().db_path))
+    if not snaps:
+        raise HTTPException(status_code=404, detail="no snapshots yet; POST /backup first")
+    return FileResponse(snaps[-1], media_type="application/gzip",
+                        filename=os.path.basename(snaps[-1]))
 
 
 @app.get("/stats")
@@ -330,6 +429,10 @@ async def stats(request: Request):
         "causal_mode": _core().llm_mode,
         "last_maintenance": STATE.last_maintenance,
         "last_maintenance_at": STATE.last_maintenance_at,
+        "last_backup": STATE.last_backup,
+        "last_backup_at": _iso(STATE.last_backup_at),
+        "last_backup_error": STATE.last_backup_error,
+        "migration": _core().last_migration,
         "agents_configured": STATE.auth.agent_names if STATE.auth else [],
     })
     return data
