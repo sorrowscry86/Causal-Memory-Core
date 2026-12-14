@@ -48,7 +48,7 @@ class Config:
 
     # MCP Server settings
     MCP_SERVER_NAME = os.getenv('MCP_SERVER_NAME', 'causal-memory-core')
-    MCP_SERVER_VERSION = os.getenv('MCP_SERVER_VERSION', '1.4.0')
+    MCP_SERVER_VERSION = os.getenv('MCP_SERVER_VERSION', '1.5.0')
 
     # Backups (app-level DuckDB snapshots; optional S3-compatible offsite copy)
     BACKUP_DIR = os.getenv('BACKUP_DIR', '')  # default: <db dir>/backups

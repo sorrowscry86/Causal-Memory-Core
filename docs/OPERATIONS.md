@@ -1,4 +1,4 @@
-# Operations: embeddings, backups, restore
+# Operations: embeddings, backups, restore, MCP
 
 ## Embeddings
 
@@ -64,3 +64,13 @@ To restore in production:
 - **Reviews:**
   - `GET /reviews?status=pending` (read role) lists queued verdicts.
   - `POST /reviews/resolve {"event_id", "candidate_id", "accept"}` (admin role) links or rejects one. It is idempotent.
+
+## MCP (SDK v2, protocol 2026-07-28)
+
+- The server runs MCP Python SDK 2.3 (Python 3.11+). One server object speaks the stateless, handshake-free 2026-07-28 protocol and older protocols (2025-11-25 and earlier), so v1 and v2 clients both work.
+- Endpoints, all behind the same agent tokens as REST:
+  - `/mcp`: Streamable HTTP. Use this one.
+  - `/sse` + `/messages/`: legacy SSE, for older clients.
+- To connect a client, point it at `https://cmc-memory-live.up.railway.app/mcp` with the header `Authorization: Bearer <agent token>`. `mcp_config_railway.json` has an example. Clients that only speak stdio can use `npx mcp-remote <url> --header "Authorization: Bearer <token>"`.
+- Results: tool failures (bad arguments, a forbidden role, core errors) return `isError: true` with a readable message. An unknown tool name returns JSON-RPC error -32602.
+- `tools/list` only shows the tools the caller's role allows.

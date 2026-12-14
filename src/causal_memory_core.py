@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-"""Causal Memory Core v1.4.0 — vitality-based forgetting, SQL vector search,
+"""Causal Memory Core v1.5.0 — vitality-based forgetting, SQL vector search,
 self-healing embedding migrations and verified snapshots."""
 
 import atexit

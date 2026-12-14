@@ -65,7 +65,7 @@ class TestMCPServer(unittest.TestCase):
             self.assertIn("Add a new event", add_event_tool.description)
 
             # Check input schema for add_event
-            schema = add_event_tool.inputSchema
+            schema = add_event_tool.input_schema
             self.assertEqual(schema["type"], "object")
             self.assertIn("effect", schema["properties"])
             self.assertEqual(schema["required"], ["effect"])
@@ -78,7 +78,7 @@ class TestMCPServer(unittest.TestCase):
             self.assertIn("Query the causal memory", query_tool.description)
 
             # Check input schema for query
-            schema = query_tool.inputSchema
+            schema = query_tool.input_schema
             self.assertEqual(schema["type"], "object")
             self.assertIn("query", schema["properties"])
             self.assertEqual(schema["required"], ["query"])

@@ -68,13 +68,13 @@ class TestCausalMemoryCoreMCPServerE2E:
         add_event_tool = next((tool for tool in tools if tool.name == "add_event"), None)
         assert add_event_tool is not None
         assert add_event_tool.description is not None
-        assert "effect" in add_event_tool.inputSchema["properties"]
+        assert "effect" in add_event_tool.input_schema["properties"]
         
         # Verify query tool
         query_tool = next((tool for tool in tools if tool.name == "query"), None)
         assert query_tool is not None
         assert query_tool.description is not None
-        assert "query" in query_tool.inputSchema["properties"]
+        assert "query" in query_tool.input_schema["properties"]
     
     @pytest.mark.asyncio
     async def test_e2e_add_event_tool(self, mock_memory_core, mcp_server_module):
