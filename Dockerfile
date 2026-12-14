@@ -1,15 +1,13 @@
 # Causal Memory Core — hosted server (REST + MCP, per-agent auth)
+# Static model2vec embeddings: no PyTorch, ~150 MB RSS, sub-second boot.
 FROM python:3.12-slim AS builder
 WORKDIR /app
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential \
-    && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt constraints.txt ./
-# CPU-only PyTorch keeps the image ~1.5GB smaller than the CUDA build.
-RUN pip install --no-cache-dir torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu \
-    && pip install --no-cache-dir -r requirements.txt -c constraints.txt
+RUN pip install --no-cache-dir -r requirements.txt -c constraints.txt
 # Bake the embedding model into the image: no download at boot, no HF outage risk.
 ENV HF_HOME=/opt/hf
-RUN python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('all-MiniLM-L6-v2')"
+ARG EMBEDDING_MODEL=minishlab/blink-8M
+RUN python -c "from model2vec import StaticModel; m=StaticModel.from_pretrained('${EMBEDDING_MODEL}'); assert m.encode(['ok']).shape[1]>0"
 
 FROM python:3.12-slim
 WORKDIR /app

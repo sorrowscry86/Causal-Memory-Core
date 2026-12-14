@@ -10,8 +10,11 @@ class Config:
     DB_PATH = os.getenv('DB_PATH', 'causal_memory.db')
     
     # Embedding model settings
-    EMBEDDING_MODEL = os.getenv('EMBEDDING_MODEL', 'all-MiniLM-L6-v2')
-    EMBEDDING_DIMENSION = 384  # Dimension for all-MiniLM-L6-v2
+    # Default: static model2vec embeddings (no PyTorch, ~150 MB RSS).
+    # Any sentence-transformers model still works (e.g. all-MiniLM-L6-v2);
+    # changing models triggers an automatic re-embed migration on startup.
+    EMBEDDING_MODEL = os.getenv('EMBEDDING_MODEL', 'minishlab/blink-8M')
+    EMBEDDING_DIMENSION = 256 if EMBEDDING_MODEL.startswith('minishlab/') else 384
     
     # LLM settings
     OPENAI_API_KEY = os.getenv('OPENAI_API_KEY')
@@ -21,7 +24,15 @@ class Config:
     
     # Search settings
     MAX_POTENTIAL_CAUSES = int(os.getenv('MAX_POTENTIAL_CAUSES', '5'))
-    SIMILARITY_THRESHOLD = float(os.getenv('SIMILARITY_THRESHOLD', '0.5'))
+    # Query-anchor threshold, calibrated per backend (see cmc_embeddings).
+    SIMILARITY_THRESHOLD = float(os.getenv(
+        'SIMILARITY_THRESHOLD',
+        '0.25' if EMBEDDING_MODEL.startswith('minishlab/') else '0.5'))
+    # Cause-candidate floor: deliberately low. Embedding similarity alone is a
+    # weak causality signal, so it only shortlists; the judge decides.
+    CAUSE_CANDIDATE_THRESHOLD = float(os.getenv('CAUSE_CANDIDATE_THRESHOLD', '0.15'))
+    # Heuristic (no judge) soft-link threshold.
+    SOFT_LINK_THRESHOLD = float(os.getenv('SOFT_LINK_THRESHOLD', '0.85'))
     TIME_DECAY_HOURS = int(os.getenv('TIME_DECAY_HOURS', '24'))
 
     # Narrative chain settings
@@ -37,4 +48,9 @@ class Config:
 
     # MCP Server settings
     MCP_SERVER_NAME = os.getenv('MCP_SERVER_NAME', 'causal-memory-core')
-    MCP_SERVER_VERSION = os.getenv('MCP_SERVER_VERSION', '1.3.0')
+    MCP_SERVER_VERSION = os.getenv('MCP_SERVER_VERSION', '1.4.0')
+
+    # Backups (app-level DuckDB snapshots; optional S3-compatible offsite copy)
+    BACKUP_DIR = os.getenv('BACKUP_DIR', '')  # default: <db dir>/backups
+    BACKUP_INTERVAL_HOURS = float(os.getenv('BACKUP_INTERVAL_HOURS', '24'))
+    BACKUP_KEEP = int(os.getenv('BACKUP_KEEP', '7'))

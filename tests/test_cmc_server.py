@@ -176,3 +176,27 @@ def test_mcp_call_enforces_roles_and_attributes_agent(tmp_path, monkeypatch):
                  {"name": "query", "arguments": {"query": "agent wrote via mcp"}})
         assert "agent wrote via mcp" in q.json()["result"]["content"][0]["text"]
         assert c.get("/stats", headers=_h(ADMIN_T)).json()["events_by_agent"] == {"writer": 1}
+
+
+# ---------------------------------------------------------------- backups
+def test_backup_endpoints_admin_only(tmp_path, monkeypatch):
+    monkeypatch.setenv("BACKUP_INTERVAL_HOURS", "0")
+    for k in ("BUCKET", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY", "ENDPOINT"):
+        monkeypatch.delenv(f"BACKUP_S3_{k}", raising=False)
+    with _client(tmp_path, monkeypatch, _keys()) as c:
+        c.post("/events", headers=_h(WRITE_T), json={"effect_text": "backup me"})
+        assert c.post("/backup", headers=_h(READ_T)).status_code == 403
+        assert c.get("/backup/latest", headers=_h(WRITE_T)).status_code == 403
+        assert c.get("/backup/latest", headers=_h(ADMIN_T)).status_code == 404
+        r = c.post("/backup", headers=_h(ADMIN_T))
+        assert r.status_code == 200 and r.json()["counts"]["events"] == 1
+        dl = c.get("/backup/latest", headers=_h(ADMIN_T))
+        assert dl.status_code == 200 and dl.content[:2] == b"\x1f\x8b"
+        h = c.get("/health").json()
+        assert h["last_backup_at"] and h["last_backup_error"] is None
+        assert h["offsite_backup"] is False and "embedding_model" in h
+        s = c.get("/stats", headers=_h(READ_T)).json()
+        assert s["last_backup"]["counts"]["events"] == 1
+    # bookkeeping survives a restart
+    with _client(tmp_path, monkeypatch, _keys()) as c:
+        assert c.get("/health").json()["last_backup_at"]
