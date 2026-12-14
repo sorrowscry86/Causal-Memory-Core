@@ -65,8 +65,8 @@ class D1Judge:
         if not api_key:
             raise ValueError("LIQUID_API_KEY is required for the d1 judge")
         self._key = api_key
-        self.model = model or os.getenv("D1_MODEL", "d1.3-ultra")
-        self.url = url or os.getenv("D1_URL", DEFAULT_URL)
+        self.model: str = model or os.getenv("D1_MODEL") or "d1.3-ultra"
+        self.url: str = url or os.getenv("D1_URL") or DEFAULT_URL
         self.timeout = timeout if timeout is not None else float(os.getenv("D1_TIMEOUT_S", "6"))
         self.retries = retries if retries is not None else int(os.getenv("D1_RETRIES", "1"))
         self.link_threshold = (link_threshold if link_threshold is not None
