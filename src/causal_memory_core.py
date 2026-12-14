@@ -11,7 +11,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import math
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Tuple
 
 import duckdb
 import numpy as np
@@ -378,11 +378,58 @@ class CausalMemoryCore:
         return embedding
 
     def add_event(self, effect_text: str) -> None:
+        self._add_event(effect_text, None)
+
+    def _add_event(self, effect_text: str, idem_key: Optional[str]) -> bool:
+        """Three-phase write so slow causal judges never hold the core lock.
+
+        1. Under the lock: dedupe check, embed, snapshot candidate causes.
+        2. Without the lock: ask the judge (d1 / LLM network calls).
+        3. Under the lock: re-check dedupe, drop candidates archived meanwhile,
+           insert the event, queue any review, record the idempotency key.
+        """
         if not effect_text or not effect_text.strip():
             raise ValueError("effect_text cannot be empty")
-        embedding = self._get_cached_embedding(effect_text)
-        potential_causes = self._find_potential_causes(embedding, effect_text)
+        with self._lock:
+            if idem_key and self._idem_seen(idem_key):
+                return False
+            embedding = self._get_cached_embedding(effect_text)
+            potential_causes = self._find_potential_causes(embedding, effect_text)
 
+        cause_id, relationship_text, confidence, judge_name, review = \
+            self._decide_cause(effect_text, potential_causes)
+
+        with self._lock:
+            if idem_key and self._idem_seen(idem_key):
+                return False
+            wanted = [i for i in (cause_id, review[0] if review else None) if i is not None]
+            live = {r[0] for r in self.conn.execute(
+                "SELECT event_id FROM events WHERE event_id IN (SELECT UNNEST(?))",
+                [wanted]).fetchall()} if wanted else set()
+            if cause_id is not None and cause_id not in live:
+                logger.info("Cause %s archived during judging; storing event unlinked", cause_id)
+                cause_id = relationship_text = confidence = judge_name = None
+            if review is not None and review[0] not in live:
+                review = None
+            event_id = self._insert_event(effect_text, embedding, cause_id, relationship_text,
+                                          confidence, judge_name)
+            if review is not None:
+                candidate_id, v = review
+                self.conn.execute(
+                    "INSERT INTO causal_reviews (event_id, candidate_id, probability, p_none, "
+                    "p_caused, model, status, created_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)",
+                    [event_id, candidate_id, v.probability, v.p_none, v.p_caused, v.model,
+                     datetime.now(timezone.utc)],
+                )
+            if cause_id is not None:
+                self._apply_causal_boost(cause_id)
+            if idem_key:
+                self.conn.execute("INSERT INTO _idempotency VALUES (?, ?, ?)",
+                                  [idem_key, CURRENT_AGENT.get(), datetime.now(timezone.utc)])
+        return True
+
+    def _decide_cause(self, effect_text: str, potential_causes: List[Tuple[Event, float]]):
+        """Pick a cause from the candidate snapshot. May do network I/O; no DB access."""
         cause_id: Optional[int] = None
         relationship_text: Optional[str] = None
         confidence: Optional[float] = None
@@ -412,19 +459,7 @@ class CausalMemoryCore:
                     confidence, judge_name = score, "heuristic"
                     logger.info("Soft link enforced (score %.3f) for event %s", score, cause.event_id)
                     break
-
-        event_id = self._insert_event(effect_text, embedding, cause_id, relationship_text,
-                                      confidence, judge_name)
-        if review is not None:
-            candidate_id, v = review
-            self.conn.execute(
-                "INSERT INTO causal_reviews (event_id, candidate_id, probability, p_none, "
-                "p_caused, model, status, created_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)",
-                [event_id, candidate_id, v.probability, v.p_none, v.p_caused, v.model,
-                 datetime.now(timezone.utc)],
-            )
-        if cause_id is not None:
-            self._apply_causal_boost(cause_id)
+        return cause_id, relationship_text, confidence, judge_name, review
 
     def list_reviews(self, status: str = "pending", limit: int = 50) -> List[dict]:
         with self._lock:
@@ -731,14 +766,18 @@ class CausalMemoryCore:
     def _format_chain_as_narrative(self, chain: List[Event]) -> str:
         if not chain:
             return "No causal chain found."
-        narrative = f"Initially, {chain[0].effect_text}."
+
+        def clause(text: str) -> str:
+            return text.strip().rstrip(".").rstrip()
+
+        narrative = f"Initially, {clause(chain[0].effect_text)}."
         periodic = []
         for idx, event in enumerate(chain[1:], start=1):
             rel = f" ({event.relationship_text})" if event.relationship_text else ""
             if idx == 1:
-                periodic.append(f"This led to {event.effect_text}{rel}.")
+                periodic.append(f"This led to {clause(event.effect_text)}{rel}.")
             else:
-                periodic.append(f"Which in turn caused {event.effect_text}{rel}.")
+                periodic.append(f"Which in turn caused {clause(event.effect_text)}{rel}.")
         if periodic:
             narrative += " " + " ".join(periodic)
         return narrative
@@ -811,22 +850,15 @@ class CausalMemoryCore:
         key = str(idempotency_key).strip()[:200]
         if not key:
             raise ValueError("idempotency_key cannot be blank")
-        with self._lock:
-            self.conn.execute(
-                "CREATE TABLE IF NOT EXISTS _idempotency ("
-                "key VARCHAR PRIMARY KEY, agent VARCHAR, created_at TIMESTAMP NOT NULL)"
-            )
-            scoped = f"{CURRENT_AGENT.get() or ''}:{key}"
-            if self.conn.execute(
-                "SELECT 1 FROM _idempotency WHERE key = ?", [scoped]
-            ).fetchone():
-                return False
-            self.add_event(effect_text)
-            self.conn.execute(
-                "INSERT INTO _idempotency VALUES (?, ?, ?)",
-                [scoped, CURRENT_AGENT.get(), datetime.now(timezone.utc)],
-            )
-            return True
+        return self._add_event(effect_text, f"{CURRENT_AGENT.get() or ''}:{key}")
+
+    def _idem_seen(self, scoped: str) -> bool:
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS _idempotency ("
+            "key VARCHAR PRIMARY KEY, agent VARCHAR, created_at TIMESTAMP NOT NULL)"
+        )
+        return self.conn.execute(
+            "SELECT 1 FROM _idempotency WHERE key = ?", [scoped]).fetchone() is not None
 
     def stats(self) -> dict:
         """Counts and vitality summary for health/monitoring."""
@@ -916,5 +948,6 @@ def _locked(fn):
     return wrapper
 
 
-for _name in ("add_event", "query", "run_maintenance_sweep", "query_as_ref", "add_event_chain"):
+# add_event / add_event_chain lock internally (judge calls run outside the lock).
+for _name in ("query", "run_maintenance_sweep", "query_as_ref"):
     setattr(CausalMemoryCore, _name, _locked(getattr(CausalMemoryCore, _name)))
