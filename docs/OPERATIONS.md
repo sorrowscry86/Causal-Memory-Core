@@ -59,6 +59,7 @@ To restore in production:
 - **Reliability:**
   - `D1_TIMEOUT_S` (6) and `D1_RETRIES` (1) bound each call. Retries happen only on 5xx, 429 and network errors.
   - After 3 straight failures a circuit breaker pauses calls for 120 s. During errors the server falls back to heuristic linking.
+  - The judge call runs outside the database lock, so a slow d1 response never blocks other reads or writes. Afterwards the write re-checks the idempotency key and drops a chosen cause that maintenance archived in the meantime.
   - `/health` → `judge` reports calls, errors, last error, latency and breaker state.
 - **Reviews:**
   - `GET /reviews?status=pending` (read role) lists queued verdicts.
