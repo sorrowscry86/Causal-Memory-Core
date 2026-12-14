@@ -307,6 +307,12 @@ class ChainIn(BaseModel):
     chain: dict
 
 
+class ReviewIn(BaseModel):
+    event_id: int
+    candidate_id: int
+    accept: bool
+
+
 @app.get("/")
 async def root():
     return {
@@ -335,6 +341,8 @@ async def health():
         "database": "ok" if db_ok else "unavailable",
         "auth": "configured" if auth_ok else (STATE.auth_error or "unavailable"),
         "causal_mode": core.llm_mode if core is not None else None,
+        "judge": (core.judge.status() if core is not None and getattr(core, "judge", None)
+                  and hasattr(core.judge, "status") else None),
         "vcl2l": VCL2L_MODE,
         "uptime_s": int(time.time() - STATE.started_at),
         "embedding_model": core.embedding_model_name if core is not None else None,
@@ -397,6 +405,25 @@ async def maintenance(request: Request):
     return await asyncio.to_thread(_run_maintenance_now)
 
 
+@app.get("/reviews")
+async def reviews(request: Request, status: str = "pending", limit: int = 50):
+    """Causal verdicts the judge was unsure about (0.5 <= p < 0.8)."""
+    _require(request, "read")
+    if status not in ("pending", "accepted", "rejected"):
+        raise HTTPException(status_code=400, detail="status must be pending|accepted|rejected")
+    return {"reviews": await asyncio.to_thread(_core().list_reviews, status, max(1, min(limit, 500)))}
+
+
+@app.post("/reviews/resolve")
+async def resolve_review(request: Request, body: ReviewIn):
+    agent = _require(request, "admin")
+    try:
+        return await asyncio.to_thread(_core().resolve_review, body.event_id, body.candidate_id,
+                                       body.accept, agent.name)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
 @app.post("/backup")
 async def backup_now(request: Request):
     _require(request, "admin")
@@ -427,6 +454,8 @@ async def stats(request: Request):
     data = await asyncio.to_thread(_core().stats)
     data.update({
         "causal_mode": _core().llm_mode,
+        "judge": (_core().judge.status() if getattr(_core(), "judge", None)
+                  and hasattr(_core().judge, "status") else None),
         "last_maintenance": STATE.last_maintenance,
         "last_maintenance_at": STATE.last_maintenance_at,
         "last_backup": STATE.last_backup,
