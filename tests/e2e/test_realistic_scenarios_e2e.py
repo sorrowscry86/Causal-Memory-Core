@@ -82,8 +82,11 @@ class TestRealisticScenariosE2E:
                 base = [0.5, 0.3, 0.2, 0.1]
             
             # Add small random variation to make embeddings more realistic
+            # Deterministic per-text variation (seeded) so the test is not flaky.
+            import hashlib
             import random
-            variation = [random.uniform(-0.1, 0.1) for _ in range(4)]
+            rng = random.Random(int(hashlib.md5(text.encode()).hexdigest(), 16))
+            variation = [rng.uniform(-0.1, 0.1) for _ in range(4)]
             return [max(0, min(1, b + v)) for b, v in zip(base, variation)]
         
         mock_embedder.encode.side_effect = mock_encode
