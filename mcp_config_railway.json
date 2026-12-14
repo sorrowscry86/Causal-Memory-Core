@@ -3,7 +3,9 @@
     "causal-memory-local": {
       "type": "stdio",
       "command": "python",
-      "args": ["d:/Development/Causal Memory Core/src/mcp_server.py"],
+      "args": [
+        "d:/Development/Causal Memory Core/src/mcp_server.py"
+      ],
       "env": {
         "OPENAI_API_KEY": "${env:OPENAI_API_KEY}",
         "DB_PATH": "d:\\Development\\Causal Memory Core\\causal_memory.db",
@@ -16,12 +18,10 @@
       }
     },
     "causal-memory-railway": {
-      "type": "stdio",
-      "command": "python",
-      "args": ["d:/Development/Causal Memory Core/src/mcp_railway_client.py"],
-      "env": {
-        "RAILWAY_BASE_URL": "https://causal-memory-core-production.up.railway.app",
-        "API_KEY": "${env:CMC_API_KEY}"
+      "type": "http",
+      "url": "https://cmc-memory-live.up.railway.app/mcp",
+      "headers": {
+        "Authorization": "Bearer ${env:CMC_TOKEN}"
       }
     }
   }

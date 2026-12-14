@@ -8,12 +8,13 @@ Supports dual transports: stdio for local usage and Starlette/uvicorn SSE for cl
 import asyncio
 import logging
 import os
-from typing import Optional
+from typing import Any, Optional
 
 # MCP SDK imports
 from mcp.server.models import InitializationOptions
 import mcp.types as types
-from mcp.server import NotificationOptions, Server
+from mcp import MCPError
+from mcp.server import NotificationOptions, Server, ServerRequestContext
 from mcp.server.stdio import stdio_server
 
 try:
@@ -38,30 +39,30 @@ try:
 except ImportError:  # pragma: no cover
     from src.cmc_auth import CURRENT_PRINCIPAL, TOOL_ROLES
 
+try:
+    from causal_memory_core import CURRENT_AGENT
+except ImportError:  # pragma: no cover
+    from src.causal_memory_core import CURRENT_AGENT
+
 # When served over HTTP (cmc_server), every tool call must carry an
 # authenticated principal. stdio (local, single-user) leaves this False.
 REQUIRE_AUTH = False
 
 
-def _principal():
+def _principal(ctx: Any = None):
     """Authenticated agent for the current call (contextvar, then request scope)."""
     agent = CURRENT_PRINCIPAL.get()
     if agent is not None:
         return agent
-    try:
-        req = server.request_context.request
-        if req is not None:
-            return req.scope.get("state", {}).get("cmc_agent")
-    except Exception:
-        pass
+    req = getattr(ctx, "request", None)
+    scope = getattr(req, "scope", None)
+    if isinstance(scope, dict):
+        return scope.get("state", {}).get("cmc_agent")
     return None
 
 # Set up logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("causal-memory-mcp")
-
-# Create server instance
-server = Server(Config.MCP_SERVER_NAME, version=Config.MCP_SERVER_VERSION)
 
 # Global memory core instance
 memory_core = None
@@ -81,13 +82,12 @@ Use add_event() after actions. Use query() before responding to complex requests
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 """
 
-@server.list_tools()
-async def handle_list_tools() -> list[types.Tool]:
+async def handle_list_tools(ctx: Any = None) -> list[types.Tool]:
     """List the tools the caller is allowed to use."""
     tools = _all_tools()
     if not REQUIRE_AUTH:
         return tools
-    agent = _principal()
+    agent = _principal(ctx)
     if agent is None:
         return []
     return [t for t in tools if agent.can(TOOL_ROLES.get(t.name, "admin"))]
@@ -98,7 +98,7 @@ def _all_tools() -> list[types.Tool]:
         types.Tool(
             name="add_event",
             description="[INVOLUNTARY MEMORY PROTOCOL] Add a new event to the causal memory system. You MUST call this after completing any significant action. The system will automatically determine causal relationships with previous events using semantic similarity and LLM reasoning, creating links that enable narrative chain reconstruction.",
-            inputSchema={
+            input_schema={
                 "type": "object",
                 "properties": {
                     "effect": {
@@ -116,7 +116,7 @@ def _all_tools() -> list[types.Tool]:
         types.Tool(
             name="query",
             description="[INVOLUNTARY MEMORY PROTOCOL] Query the causal memory for context. You MUST call this before formulating responses to complex requests. Returns the complete causal narrative leading to relevant events.",
-            inputSchema={
+            input_schema={
                 "type": "object",
                 "properties": {
                     "query": {
@@ -130,7 +130,7 @@ def _all_tools() -> list[types.Tool]:
         types.Tool(
             name="run_memory_maintenance",
             description="Trigger a memory maintenance sweep. Applies vitality decay to all live events, archives events below the vitality threshold, and returns memory health statistics.",
-            inputSchema={
+            input_schema={
                 "type": "object",
                 "properties": {},
                 "required": []
@@ -139,7 +139,7 @@ def _all_tools() -> list[types.Tool]:
         types.Tool(
             name="query_as_ref",
             description="Query the causal memory and return the result wrapped as a vcL2L CONTEXT_REF ref dict suitable for embedding in a vcL2L chain. Returns an error dict if no relevant context is found.",
-            inputSchema={
+            input_schema={
                 "type": "object",
                 "properties": {
                     "query": {
@@ -158,7 +158,7 @@ def _all_tools() -> list[types.Tool]:
         types.Tool(
             name="add_event_chain",
             description="Accept a vcL2L wire-format chain dict, extract the key learning step from the REASONING_TRACE frame, and store it as a causal memory event.",
-            inputSchema={
+            input_schema={
                 "type": "object",
                 "properties": {
                     "chain": {
@@ -171,9 +171,9 @@ def _all_tools() -> list[types.Tool]:
         ),
     ]
 
-@server.call_tool()
-async def handle_call_tool(name: str, arguments: Optional[dict]) -> list[types.TextContent]:
-    """Handle tool calls"""
+async def handle_call_tool(name: str, arguments: Optional[dict],
+                           ctx: Any = None) -> list[types.TextContent]:
+    """Run one tool. Core calls go to a worker thread so the event loop stays free."""
     global memory_core
     
     # Initialize memory core if not already done
@@ -191,8 +191,8 @@ async def handle_call_tool(name: str, arguments: Optional[dict]) -> list[types.T
     if arguments is None:
         arguments = {}
 
+    agent = _principal(ctx)
     if REQUIRE_AUTH:
-        agent = _principal()
         required = TOOL_ROLES.get(name, "admin")
         if agent is None:
             return [types.TextContent(type="text", text="Error: unauthorized (no valid CMC token)")]
@@ -213,9 +213,9 @@ async def handle_call_tool(name: str, arguments: Optional[dict]) -> list[types.T
             
             idem = arguments.get("idempotency_key")
             if idem:
-                stored = memory_core.add_event_once(effect, idem)
+                stored = await _call(agent, memory_core.add_event_once, effect, idem)
             else:
-                memory_core.add_event(effect)
+                await _call(agent, memory_core.add_event, effect)
                 stored = True
             if not stored:
                 return [types.TextContent(
@@ -236,7 +236,7 @@ async def handle_call_tool(name: str, arguments: Optional[dict]) -> list[types.T
                     text="Error: 'query' parameter is required"
                 )]
             
-            context = memory_core.get_context(query)
+            context = await _call(agent, memory_core.get_context, query)
             logger.info(f"Retrieved context for query: {query}")
             
             # Inject memory mandate reminder with context
@@ -248,7 +248,7 @@ async def handle_call_tool(name: str, arguments: Optional[dict]) -> list[types.T
             )]
             
         elif name == "run_memory_maintenance":
-            result = memory_core.run_maintenance_sweep()
+            result = await _call(agent, memory_core.run_maintenance_sweep)
             return [types.TextContent(
                 type="text",
                 text=(
@@ -272,7 +272,7 @@ async def handle_call_tool(name: str, arguments: Optional[dict]) -> list[types.T
                     text="Error: 'query' parameter is required"
                 )]
             ref_id = arguments.get("ref_id", "CR-001")
-            result = memory_core.query_as_ref(query, ref_id)
+            result = await _call(agent, memory_core.query_as_ref, query, ref_id)
             logger.info(f"query_as_ref: {result}")
             return [types.TextContent(
                 type="text",
@@ -287,7 +287,7 @@ async def handle_call_tool(name: str, arguments: Optional[dict]) -> list[types.T
                     type="text",
                     text="Error: 'chain' parameter is required"
                 )]
-            result = memory_core.add_event_chain(chain_wire)
+            result = await _call(agent, memory_core.add_event_chain, chain_wire)
             logger.info(f"add_event_chain: {result}")
             return [types.TextContent(
                 type="text",
@@ -306,6 +306,46 @@ async def handle_call_tool(name: str, arguments: Optional[dict]) -> list[types.T
             type="text",
             text=f"Error executing {name}: {str(e)}"
         )]
+
+async def _call(agent: Any, fn: Any, *args: Any) -> Any:
+    """Run a blocking core call in a thread, attributing writes to the caller."""
+    def run() -> Any:
+        tok = CURRENT_AGENT.set(agent.name) if agent is not None else None
+        try:
+            return fn(*args)
+        finally:
+            if tok is not None:
+                CURRENT_AGENT.reset(tok)
+    return await asyncio.to_thread(run)
+
+
+_ERROR_PREFIXES = ("Error", "Unknown tool")
+
+
+async def _on_list_tools(ctx: ServerRequestContext, params: Optional[types.PaginatedRequestParams]
+                         ) -> types.ListToolsResult:
+    return types.ListToolsResult(tools=await handle_list_tools(ctx))
+
+
+async def _on_call_tool(ctx: ServerRequestContext, params: types.CallToolRequestParams
+                        ) -> types.CallToolResult:
+    if params.name not in {t.name for t in _all_tools()}:
+        raise MCPError(types.INVALID_PARAMS, f"Unknown tool: {params.name}")
+    content = await handle_call_tool(params.name, params.arguments or {}, ctx)
+    failed = any(c.text.startswith(_ERROR_PREFIXES) for c in content)
+    return types.CallToolResult(content=list(content), is_error=failed)
+
+
+# MCP SDK v2: handlers are constructor arguments. One Server object speaks both
+# the 2026-07-28 protocol (stateless, no handshake) and older clients.
+server: Server = Server(
+    Config.MCP_SERVER_NAME,
+    version=Config.MCP_SERVER_VERSION,
+    instructions=MEMORY_MANDATE,
+    on_list_tools=_on_list_tools,
+    on_call_tool=_on_call_tool,
+)
+
 
 def _build_initialization_options() -> InitializationOptions:
     return InitializationOptions(
