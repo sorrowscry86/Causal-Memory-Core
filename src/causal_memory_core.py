@@ -21,6 +21,11 @@ try:
 except ImportError:  # pragma: no cover - package-style import
     from src.cmc_embeddings import embedder_dim as _embedder_dim, load_embedder as _load_embedder
 
+try:
+    from cmc_judge import D1Judge, relationship_text as _d1_relationship
+except ImportError:  # pragma: no cover - package-style import
+    from src.cmc_judge import D1Judge, relationship_text as _d1_relationship
+
 # Backwards-compatible factory name (tests patch ``SentenceTransformer``).
 # Dispatches to model2vec or sentence-transformers by model name.
 SentenceTransformer = _load_embedder
@@ -90,6 +95,7 @@ class CausalMemoryCore:
         time_decay_hours: Optional[int] = None,
         max_consequence_depth: Optional[int] = None,
         embedding_cache_size: int = 1000,
+        causal_judge: Any | None = None,
     ) -> None:
         self.config = Config()
         self.db_path = db_path or self.config.DB_PATH
@@ -128,9 +134,22 @@ class CausalMemoryCore:
         self.conn: duckdb.DuckDBPyConnection = duckdb.connect(self.db_path)
         self._initialize_database()
 
-        self.llm = llm_client or self._initialize_llm()
-        # "llm" = LLM causal judgments; "heuristic" = semantic soft-links only.
-        self.llm_mode = "llm" if self.llm else "heuristic"
+        # Causal judge selection (CAUSAL_JUDGE = auto | d1 | llm | heuristic):
+        #   "d1"        Liquid d1 decision model, calibrated probabilities
+        #   "llm"       OpenAI-compatible chat model
+        #   "heuristic" semantic soft-links only
+        self.judge: Any = causal_judge
+        self.llm = llm_client
+        mode = os.getenv("CAUSAL_JUDGE", "auto").strip().lower()
+        if self.judge is None and self.llm is None:
+            liquid_key = os.getenv("LIQUID_API_KEY", "").strip()
+            if mode in ("auto", "d1") and liquid_key:
+                self.judge = D1Judge(liquid_key)
+            elif mode == "d1":
+                raise ValueError("CAUSAL_JUDGE=d1 requires LIQUID_API_KEY")
+            elif mode in ("auto", "llm"):
+                self.llm = self._initialize_llm()
+        self.llm_mode = "d1" if self.judge else ("llm" if self.llm else "heuristic")
         self.embedder = embedding_model or self._initialize_embedder()
         self._reconcile_embeddings()
 
@@ -171,6 +190,8 @@ class CausalMemoryCore:
             ("last_accessed", "TIMESTAMP"),
             ("expires_at", "TIMESTAMP"),
             ("agent", "VARCHAR"),
+            ("causal_confidence", "DOUBLE"),
+            ("causal_judge", "VARCHAR"),
         ]:
             try:
                 self.conn.execute(f"ALTER TABLE events ADD COLUMN IF NOT EXISTS {col} {col_type}")
@@ -206,10 +227,29 @@ class CausalMemoryCore:
                 archive_reason VARCHAR NOT NULL
             )
         """)
-        try:
-            self.conn.execute("ALTER TABLE events_archive ADD COLUMN IF NOT EXISTS agent VARCHAR")
-        except Exception:
-            pass
+        for col, col_type in [("agent", "VARCHAR"), ("causal_confidence", "DOUBLE"),
+                              ("causal_judge", "VARCHAR")]:
+            try:
+                self.conn.execute(
+                    f"ALTER TABLE events_archive ADD COLUMN IF NOT EXISTS {col} {col_type}")
+            except Exception:
+                pass
+        # Uncertain judge verdicts wait here instead of becoming silent links.
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS causal_reviews (
+                event_id INTEGER NOT NULL,
+                candidate_id INTEGER NOT NULL,
+                probability DOUBLE NOT NULL,
+                p_none DOUBLE,
+                p_caused DOUBLE,
+                model VARCHAR,
+                status VARCHAR NOT NULL DEFAULT 'pending',
+                created_at TIMESTAMP NOT NULL,
+                resolved_at TIMESTAMP,
+                resolved_by VARCHAR,
+                PRIMARY KEY (event_id, candidate_id)
+            )
+        """)
 
     def _initialize_llm(self):
         api_key = os.getenv("OPENAI_API_KEY")
@@ -345,22 +385,94 @@ class CausalMemoryCore:
 
         cause_id: Optional[int] = None
         relationship_text: Optional[str] = None
+        confidence: Optional[float] = None
+        judge_name: Optional[str] = None
+        review = None
 
-        for cause, score in potential_causes:
-            relationship = self._judge_causality(cause, effect_text)
-            if relationship:
-                cause_id = cause.event_id
-                relationship_text = relationship
-                break
-            if score >= self.soft_link_threshold:
-                cause_id = cause.event_id
-                relationship_text = "Sequential workflow step detected via high semantic correlation"
-                logger.info("Soft link enforced (score %.3f) for event %s", score, cause.event_id)
-                break
+        verdict = None
+        if self.judge is not None and potential_causes:
+            verdict = self.judge.judge(effect_text, [c.effect_text for c, _ in potential_causes])
+            if verdict.decision == "link":
+                cause_id = potential_causes[verdict.cause_index][0].event_id
+                confidence, judge_name = verdict.probability, verdict.model
+                relationship_text = _d1_relationship(verdict.model, verdict.probability)
+            elif verdict.decision == "review":
+                review = (potential_causes[verdict.cause_index][0].event_id, verdict)
 
-        self._insert_event(effect_text, embedding, cause_id, relationship_text)
+        if cause_id is None and (verdict is None or verdict.decision == "error"):
+            # LLM judge, or heuristic fallback (no judge / judge unavailable).
+            for cause, score in potential_causes:
+                relationship = self._judge_causality(cause, effect_text) if verdict is None else None
+                if relationship:
+                    cause_id, relationship_text, judge_name = cause.event_id, relationship, self.llm_model
+                    break
+                if score >= self.soft_link_threshold:
+                    cause_id = cause.event_id
+                    relationship_text = "Sequential workflow step detected via high semantic correlation"
+                    confidence, judge_name = score, "heuristic"
+                    logger.info("Soft link enforced (score %.3f) for event %s", score, cause.event_id)
+                    break
+
+        event_id = self._insert_event(effect_text, embedding, cause_id, relationship_text,
+                                      confidence, judge_name)
+        if review is not None:
+            candidate_id, v = review
+            self.conn.execute(
+                "INSERT INTO causal_reviews (event_id, candidate_id, probability, p_none, "
+                "p_caused, model, status, created_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)",
+                [event_id, candidate_id, v.probability, v.p_none, v.p_caused, v.model,
+                 datetime.now(timezone.utc)],
+            )
         if cause_id is not None:
             self._apply_causal_boost(cause_id)
+
+    def list_reviews(self, status: str = "pending", limit: int = 50) -> List[dict]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT r.event_id, e.effect_text, r.candidate_id, c.effect_text, r.probability, "
+                "r.p_none, r.p_caused, r.model, r.status, r.created_at "
+                "FROM causal_reviews r LEFT JOIN events e ON e.event_id = r.event_id "
+                "LEFT JOIN events c ON c.event_id = r.candidate_id "
+                "WHERE r.status = ? ORDER BY r.created_at DESC LIMIT ?",
+                [status, limit],
+            ).fetchall()
+        keys = ("event_id", "event_text", "candidate_id", "candidate_text", "probability",
+                "p_none", "p_caused", "model", "status", "created_at")
+        return [dict(zip(keys, r)) | {"created_at": str(r[9])} for r in rows]
+
+    def resolve_review(self, event_id: int, candidate_id: int, accept: bool,
+                       resolved_by: Optional[str] = None) -> dict:
+        """Accept (link) or reject a queued causal verdict. Idempotent per pair."""
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT status, probability, model FROM causal_reviews "
+                "WHERE event_id = ? AND candidate_id = ?", [event_id, candidate_id]).fetchone()
+            if not row:
+                raise KeyError("review not found")
+            if row[0] != "pending":
+                return {"status": row[0], "changed": False}
+            linked = False
+            if accept:
+                current = self.conn.execute(
+                    "SELECT cause_id FROM events WHERE event_id = ?", [event_id]).fetchone()
+                exists = self.conn.execute(
+                    "SELECT 1 FROM events WHERE event_id = ?", [candidate_id]).fetchone()
+                if not current or not exists:
+                    raise KeyError("event or candidate no longer live")
+                if current[0] is None:
+                    self.conn.execute(
+                        "UPDATE events SET cause_id = ?, relationship_text = ?, "
+                        "causal_confidence = ?, causal_judge = ? WHERE event_id = ?",
+                        [candidate_id, f"confirmed by {resolved_by or 'reviewer'}; "
+                         f"{row[2]} p={row[1]:.2f}", row[1], f"review:{row[2]}", event_id])
+                    self._apply_causal_boost(candidate_id)
+                    linked = True
+            status = "accepted" if accept else "rejected"
+            self.conn.execute(
+                "UPDATE causal_reviews SET status = ?, resolved_at = ?, resolved_by = ? "
+                "WHERE event_id = ? AND candidate_id = ?",
+                [status, datetime.now(timezone.utc), resolved_by, event_id, candidate_id])
+        return {"status": status, "changed": True, "linked": linked}
 
     def query(self, query_text: str) -> str:
         if not query_text or not query_text.strip():
@@ -462,6 +574,8 @@ class CausalMemoryCore:
         embedding: List[float],
         cause_id: Optional[int],
         relationship_text: Optional[str],
+        causal_confidence: Optional[float] = None,
+        causal_judge: Optional[str] = None,
     ) -> int:
         event_id = self._reserve_event_id()
         now = datetime.now(timezone.utc)
@@ -469,10 +583,11 @@ class CausalMemoryCore:
         self.conn.execute(
             "INSERT INTO events "
             "(event_id, timestamp, effect_text, embedding, cause_id, relationship_text, "
-            "vitality, access_count, last_accessed, expires_at, agent) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "vitality, access_count, last_accessed, expires_at, agent, "
+            "causal_confidence, causal_judge) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [event_id, now, effect_text, embedding, cause_id, relationship_text,
-             1.0, 0, now, expires_at, CURRENT_AGENT.get()],
+             1.0, 0, now, expires_at, CURRENT_AGENT.get(), causal_confidence, causal_judge],
         )
         return event_id
 
@@ -544,9 +659,11 @@ class CausalMemoryCore:
             self.conn.execute(
                 "INSERT INTO events_archive "
                 "(event_id, timestamp, effect_text, embedding, cause_id, relationship_text, "
-                "vitality, access_count, last_accessed, expires_at, archived_at, archive_reason, agent) "
+                "vitality, access_count, last_accessed, expires_at, archived_at, archive_reason, agent, "
+                "causal_confidence, causal_judge) "
                 "SELECT event_id, timestamp, effect_text, embedding, cause_id, relationship_text, "
-                "vitality, access_count, last_accessed, expires_at, ?, 'vitality_expired', agent "
+                "vitality, access_count, last_accessed, expires_at, ?, 'vitality_expired', agent, "
+                "causal_confidence, causal_judge "
                 "FROM events WHERE event_id = ?",
                 [now, event_id],
             )
@@ -719,6 +836,8 @@ class CausalMemoryCore:
                 "SELECT COUNT(*) FROM events WHERE cause_id IS NOT NULL"
             ).fetchone()[0]
             archived = self.conn.execute("SELECT COUNT(*) FROM events_archive").fetchone()[0]  # type: ignore[index]
+            pending = self.conn.execute(  # type: ignore[index]
+                "SELECT COUNT(*) FROM causal_reviews WHERE status = 'pending'").fetchone()[0]
             agents = self.conn.execute(
                 "SELECT COALESCE(agent, '(unattributed)'), COUNT(*) FROM events "
                 "GROUP BY 1 ORDER BY 2 DESC"
@@ -730,6 +849,7 @@ class CausalMemoryCore:
             "archived_events": archived,
             "embedding_model": self.embedding_model_name,
             "events_by_agent": {a: n for a, n in agents},
+            "pending_reviews": pending,
         }
 
     def ping(self) -> bool:

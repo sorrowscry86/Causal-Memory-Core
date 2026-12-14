@@ -42,6 +42,7 @@ def _client(tmp_path, monkeypatch, keys):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
     monkeypatch.delenv("API_KEY", raising=False)
+    monkeypatch.delenv("LIQUID_API_KEY", raising=False)
     monkeypatch.setenv("CMC_LLM_OPTIONAL", "true")
     monkeypatch.setenv("MAINTENANCE_INTERVAL_HOURS", "0")
     if keys is None:
@@ -200,3 +201,26 @@ def test_backup_endpoints_admin_only(tmp_path, monkeypatch):
     # bookkeeping survives a restart
     with _client(tmp_path, monkeypatch, _keys()) as c:
         assert c.get("/health").json()["last_backup_at"]
+
+
+# ---------------------------------------------------------------- reviews
+def test_review_endpoints(tmp_path, monkeypatch):
+    with _client(tmp_path, monkeypatch, _keys()) as c:
+        import cmc_server
+        core = cmc_server.STATE.core
+        core.add_event("first thing happened")
+        core.add_event("second thing happened")
+        core.conn.execute(
+            "INSERT INTO causal_reviews (event_id, candidate_id, probability, model, status, "
+            "created_at) VALUES (2, 1, 0.6, 'd1.3-ultra', 'pending', now())")
+        r = c.get("/reviews", headers=_h(READ_T))
+        assert r.status_code == 200 and r.json()["reviews"][0]["candidate_id"] == 1
+        assert c.get("/reviews?status=bogus", headers=_h(READ_T)).status_code == 400
+        body = {"event_id": 2, "candidate_id": 1, "accept": True}
+        assert c.post("/reviews/resolve", headers=_h(WRITE_T), json=body).status_code == 403
+        r = c.post("/reviews/resolve", headers=_h(ADMIN_T), json=body)
+        assert r.status_code == 200 and r.json()["linked"] is True
+        missing = {"event_id": 9, "candidate_id": 1, "accept": True}
+        assert c.post("/reviews/resolve", headers=_h(ADMIN_T), json=missing).status_code == 404
+        assert c.get("/stats", headers=_h(READ_T)).json()["pending_reviews"] == 0
+        assert "judge" in c.get("/health").json()

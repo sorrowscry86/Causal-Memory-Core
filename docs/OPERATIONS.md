@@ -38,3 +38,28 @@ To restore in production:
 2. Move the live `DB_PATH` file aside (keep it).
 3. Put `restored.db` at `DB_PATH`.
 4. Start the service and check `/health` and `/stats`.
+
+## Causal judge (Liquid d1)
+
+- Selection uses `CAUSAL_JUDGE`, which defaults to `auto`:
+  - With `LIQUID_API_KEY` set, the server uses Liquid d1.
+  - Otherwise, with `OPENAI_API_KEY` set, it uses the OpenAI-compatible LLM.
+  - Otherwise it uses heuristic soft-links.
+- To force a mode, set `CAUSAL_JUDGE` to `d1`, `llm` or `heuristic`. `d1` without a key refuses to start.
+- **One call per new event:** the new event plus the shortlisted candidates (most similar recent events) go to a Choice question ("which caused it, or none") and a Noul question ("caused at all").
+- **Decision bands** use the probability of the best non-`none` option:
+
+  | Probability | Action |
+  |---|---|
+  | ≥ `D1_LINK_THRESHOLD` (0.8) | Link. The probability and model are stored on the event. |
+  | ≥ `D1_REVIEW_THRESHOLD` (0.5) | Queued in `causal_reviews`, not linked. |
+  | Lower | No link. |
+
+- **Model:** `D1_MODEL` defaults to `d1.3-ultra`, which calibrated best on the CMC workflow set: 9/12 true pairs linked and no clear false links. Each call costs about $0.00001.
+- **Reliability:**
+  - `D1_TIMEOUT_S` (6) and `D1_RETRIES` (1) bound each call. Retries happen only on 5xx, 429 and network errors.
+  - After 3 straight failures a circuit breaker pauses calls for 120 s. During errors the server falls back to heuristic linking.
+  - `/health` → `judge` reports calls, errors, last error, latency and breaker state.
+- **Reviews:**
+  - `GET /reviews?status=pending` (read role) lists queued verdicts.
+  - `POST /reviews/resolve {"event_id", "candidate_id", "accept"}` (admin role) links or rejects one. It is idempotent.
